@@ -316,6 +316,47 @@ class Validation(unittest.TestCase):
         self.assertIsNone(gitlink.client_of("anderer-token"))
 
 
+class AdminExecHealth(SandboxHome):
+    """Ohne Container (`--admin-exec`) liegt die app.ini direkt auf dem Host der Instanz."""
+
+    def adapter(self, text):
+        ini = self.home / "app.ini"
+        ini.write_text(text)
+        return gitlink.Forgejo({"url": "http://localhost:3000", "admin_exec": "forgejo", "config": str(ini)})
+
+    def test_reads_ini_on_host(self):
+        a = self.adapter("[server]\nSSH_DOMAIN = localhost\nSSH_PORT = 2222\n[security]\nSECRET_KEY = x\n")
+        ini, warn = a.health()
+        self.assertEqual(warn, [])
+        self.assertEqual(a.ssh_endpoint(ini, "http://localhost:3000"), ("localhost", 2222))
+
+    def test_host_keys_fall_back_to_ipv4_loopback_and_fail_when_empty(self):
+        a = self.adapter("")
+        seen = []
+        orig = gitlink.keyscan
+        self.addCleanup(setattr, gitlink, "keyscan", orig)
+        gitlink.keyscan = lambda host, addr, port: seen.append(addr) or (["ssh-rsa AAA"] if addr == "127.0.0.1" else [])
+        self.assertEqual(a.host_keys("localhost", 2222), ["ssh-rsa AAA"])
+        gitlink.keyscan = lambda host, addr, port: []
+        with self.assertRaises(gitlink.Fail) as e:
+            a.host_keys("localhost", 2222)
+        self.assertEqual(e.exception.code, "no_host_keys")
+
+    def test_ssh_user_follows_platform_defaults(self):
+        a = self.adapter("")
+        P = gitlink.parse_ini
+        self.assertEqual(a.ssh_user(P("")), "git")
+        self.assertEqual(a.ssh_user(P("RUN_USER = dreamer\n")), "dreamer")
+        self.assertEqual(a.ssh_user(P("RUN_USER = d\n[server]\nBUILTIN_SSH_SERVER_USER = b\n")), "b")
+        self.assertEqual(a.ssh_user(P("RUN_USER = d\n[server]\nBUILTIN_SSH_SERVER_USER = b\nSSH_USER = s\n")), "s")
+        self.assertIn("    User dreamer\n", gitlink.ssh_block("x", "h", 22, "/k", user="dreamer")[2])
+
+    def test_warns_when_ssh_disabled(self):
+        ini, warn = self.adapter("[server]\nDISABLE_SSH = true\n[security]\nSECRET_KEY = x\n").health()
+        self.assertEqual(len(warn), 1)
+        self.assertIn("DISABLE_SSH", warn[0])
+
+
 class Cli(SandboxHome):
     def run_cli(self, *argv):
         buf = io.StringIO()

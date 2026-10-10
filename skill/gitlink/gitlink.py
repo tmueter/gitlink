@@ -55,6 +55,10 @@ LANG = "de"
 SSL_CTX = None  # gesetzt durch use_ca(), wenn eine Instanz eine interne Zertifizierungsstelle nutzt
 
 MSG = {
+    "no_host_keys": {
+        "de": "Kein SSH-Host-Key der Instanz auf Port {port} gefunden. Lösung: prüfen, ob der SSH-Server der Instanz läuft (`DISABLE_SSH`, `START_SSH_SERVER`, `SSH_PORT` in der app.ini).",
+        "en": "No SSH host key of the instance found on port {port}. Fix: check that the instance's SSH server is running (`DISABLE_SSH`, `START_SSH_SERVER`, `SSH_PORT` in app.ini).",
+    },
     "no_docker": {
         "de": "Docker ist nicht erreichbar (weder direkt noch per `sudo -n`).",
         "en": "Docker is not reachable (neither directly nor via `sudo -n`).",
@@ -182,6 +186,10 @@ MSG = {
     "w_health_skipped": {
         "de": "Gesundheitsprüfung übersprungen: app.ini nicht lesbar.",
         "en": "Health check skipped: app.ini not readable.",
+    },
+    "w_ssh_disabled": {
+        "de": "SSH ist in {platform} abgeschaltet (`DISABLE_SSH = true`); Push und Clone per SSH scheitern. Lösung: in der app.ini `DISABLE_SSH = false` und `START_SSH_SERVER = true` mit freiem `SSH_PORT` setzen, neu starten, `einrichten` wiederholen.",
+        "en": "SSH is disabled in {platform} (`DISABLE_SSH = true`); push and clone over SSH fail. Fix: set `DISABLE_SSH = false` and `START_SSH_SERVER = true` with a free `SSH_PORT` in app.ini, restart, rerun `setup`.",
     },
     "w_run_token_left": {
         "de": "Der Admin-Token {name} des Betreibers konnte nicht gelöscht werden; der nächste Lauf entfernt ihn.",
@@ -368,14 +376,14 @@ def keyfile_for(inst, name=NAME):
     return home() / ".ssh" / f"{name}_{inst}"
 
 
-def ssh_block(inst, hostname, port, keyfile, name=NAME):
+def ssh_block(inst, hostname, port, keyfile, name=NAME, user="git"):
     begin, end = f"# {name}:{inst} begin", f"# {name}:{inst} end"
     body = (
         f"{begin}\n"
         f"Host {alias(inst, name)}\n"
         f"    HostName {hostname}\n"
         f"    Port {port}\n"
-        f"    User git\n"
+        f"    User {user}\n"
         f"    IdentityFile {keyfile}\n"
         f"    IdentitiesOnly yes\n"
         f"    HostKeyAlias {alias(inst, name)}\n"
@@ -385,10 +393,10 @@ def ssh_block(inst, hostname, port, keyfile, name=NAME):
     return begin, end, body
 
 
-def update_ssh_config(inst, hostname, port, keyfile, remove=False, name=NAME):
+def update_ssh_config(inst, hostname, port, keyfile, remove=False, name=NAME, user="git"):
     cfg = private_dir(home() / ".ssh") / "config"
     text = cfg.read_text() if cfg.exists() else ""
-    begin, end, body = ssh_block(inst, hostname, port, keyfile, name)
+    begin, end, body = ssh_block(inst, hostname, port, keyfile, name, user)
     # Vorn einfügen: In ssh_config gewinnt der erste Wert, ein späteres `Host *` überschreibt so nichts.
     write_private(cfg, replace_block(text, begin, end, "" if remove else body + "\n", prepend=True))
 
@@ -964,9 +972,9 @@ class GiteaFamily:
         return self.host.run(self.host.docker() + ["exec", "-u", "git", self.container, self.cli] + config + args)
 
     def read_file(self, path):
-        if not self.container:
-            return None
-        p = self.host.run(self.host.docker() + ["exec", self.container, "cat", path], check=False)
+        """Datei im Container, bei `--admin-exec` direkt auf dem Host der Instanz."""
+        prefix = self.host.docker() + ["exec", self.container] if self.container else []
+        p = self.host.run(prefix + ["cat", path], check=False)
         return p.stdout if p.returncode == 0 else None
 
     def admins(self):
@@ -1037,6 +1045,8 @@ class GiteaFamily:
             return {}, [t("w_health_skipped")]
         ini = parse_ini(text)
         warn = [] if ini.get(("security", "SECRET_KEY")) else [t("w_secret_key", platform=self.label)]
+        if (ini.get(("server", "DISABLE_SSH")) or "").lower() == "true":
+            warn.append(t("w_ssh_disabled", platform=self.label))
         return ini, warn
 
     def ssh_endpoint(self, ini, url):
@@ -1045,6 +1055,11 @@ class GiteaFamily:
             (ini.get(("server", "SSH_DOMAIN")) or urllib.parse.urlparse(url).hostname)
         return hostname, port
 
+    def ssh_user(self, ini):
+        # Reihenfolge wie in Forgejo/Gitea; ohne Container ist RUN_USER meist nicht `git`.
+        return (ini.get(("server", "SSH_USER")) or ini.get(("server", "BUILTIN_SSH_SERVER_USER"))
+                or ini.get(("", "RUN_USER")) or "git")
+
     def host_keys(self, ssh_hostname, ssh_port):
         # Admin-Zugang läuft immer auf dem Host der Instanz; dort liegen die Keys, Scan nur über Loopback.
         keys = []
@@ -1052,7 +1067,13 @@ class GiteaFamily:
             txt = self.read_file(f"/data/ssh/ssh_host_{typ}_key.pub")
             if txt:
                 keys.append(" ".join(txt.split()[:2]))
-        return keys or keyscan(self.host, "localhost", ssh_port)
+        # `localhost` kann zuerst auf ::1 zeigen, während der Server nur auf 127.0.0.1 lauscht; daher beide.
+        for addr in ("127.0.0.1", "::1"):
+            if not keys:
+                keys = keyscan(self.host, addr, ssh_port)
+        if not keys:
+            raise Fail("no_host_keys", port=ssh_port)
+        return keys
 
     def ensure_bot(self):
         status, _ = self.api.call("GET", f"/users/{BOT}", soft=(404,))
@@ -1298,7 +1319,8 @@ def migrate_legacy():
         update_known_hosts(inst, keys)
         update_ssh_config(inst, "", 0, "", remove=True, name=LEGACY)
         if cfg.get("ssh_hostname"):
-            update_ssh_config(inst, cfg["ssh_hostname"], cfg.get("ssh_port", 22), keyfile_for(inst))
+            update_ssh_config(inst, cfg["ssh_hostname"], cfg.get("ssh_port", 22), keyfile_for(inst),
+                              user=cfg.get("ssh_user", "git"))
         old_server = cfg.pop("mcp_server", None)
         if old_server:
             run(["claude", "mcp", "remove", old_server, "-s", "user"], check=False)
@@ -1570,8 +1592,9 @@ def cmd_setup(args):
         keyfile = ensure_client_key(a, inst, client)
         keys = a.host_keys(ssh_hostname, ssh_port)
         update_known_hosts(inst, keys)
-        update_ssh_config(inst, ssh_hostname, ssh_port, keyfile)
-        cfg.update({"ssh_alias": alias(inst), "ssh_hostname": ssh_hostname, "ssh_port": ssh_port})
+        ssh_user = a.ssh_user(ini)
+        update_ssh_config(inst, ssh_hostname, ssh_port, keyfile, user=ssh_user)
+        cfg.update({"ssh_alias": alias(inst), "ssh_hostname": ssh_hostname, "ssh_port": ssh_port, "ssh_user": ssh_user})
         if remote:
             cfg["mcp_port"] = old.get("mcp_port") or free_port()
             cfg["mcp_url"] = f"http://127.0.0.1:{cfg['mcp_port']}"
