@@ -615,10 +615,11 @@ class InternalCa(SandboxHome):
         d.mkdir()
         o = ["openssl"]
         gitlink.run(o + ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=Test Root CA",
+                         "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
                          "-keyout", str(d / "ca.key"), "-out", str(d / "ca.pem")])
         gitlink.run(o + ["req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
                          "-keyout", str(d / "srv.key"), "-out", str(d / "srv.csr")])
-        (d / "ext").write_text("subjectAltName=DNS:localhost\n")
+        (d / "ext").write_text("subjectAltName=DNS:localhost\nauthorityKeyIdentifier=keyid\n")
         gitlink.run(o + ["x509", "-req", "-in", str(d / "srv.csr"), "-CA", str(d / "ca.pem"), "-CAkey", str(d / "ca.key"),
                          "-CAcreateserial", "-days", "2", "-extfile", str(d / "ext"), "-out", str(d / "srv.pem")])
         return d
