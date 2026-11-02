@@ -35,7 +35,8 @@ Rufe `uebersicht` auf. Zeige je Instanz Plattform und Adresse und darunter **nur
    - `missing_repos` nicht leer (Forgejo/Gitea): frag einmal, welche Repos Claude nutzen darf (Vorschlag: alle), dann `freigeben <repo> …`.
    - `ssh_key_required` (GitLab): zeig `details.public_key`, `details.title`, den Link `details.add_key_url` und `details.host_key_fingerprints` zum Vergleich mit `<url>/help/instance_configuration`; bitte den Betreiber, den Schlüssel einzutragen und die Fingerprints zu bestätigen. Danach `einrichten` wiederholen. Kommt der Fehler trotz eingetragenem Schlüssel erneut: [Sonderfälle](sonderfaelle.md#gitlab-ssh-port).
    - jeder andere Fehler: [Sonderfälle](sonderfaelle.md#fehlercodes).
-4. Kurz zusammenfassen (Plattform, Konto bzw. Bot, SSH-Alias, MCP-Server), dann [Empfehlung](#empfehlung), außer bei GitLab. Den MCP-Server hat das Skript schon selbst getestet (`result.mcp_check`: Server, Anzahl Tools, angemeldetes Konto); nenne das Ergebnis in einer Zeile und teste nicht von Hand nach. Seine Tools stehen dir erst nach einem Neustart von Claude Code zur Verfügung. Ein erneutes `einrichten` prüft alles noch einmal, auch den MCP-Server.
+4. Kurz zusammenfassen (Plattform, Konto bzw. Bot, SSH-Alias, MCP-Server). Den MCP-Server hat das Skript schon selbst getestet (`result.mcp_check`: Server, Anzahl Tools, angemeldetes Konto); nenne das Ergebnis in einer Zeile und teste nicht von Hand nach. Seine Tools stehen dir erst nach einem Neustart von Claude Code zur Verfügung. Ein erneutes `einrichten` prüft alles noch einmal, auch den MCP-Server.
+5. Zum Schluss [Empfehlung](#empfehlung), außer bei GitLab.
 
 ## verbinden / connect
 
@@ -78,10 +79,17 @@ Eine Frage: „Repo `<repo>` samt Issues endgültig löschen? Lokales Verzeichni
 
 ## Empfehlung
 
-Einmal pro Sitzung, nach `einrichten` oder `repo` (nicht bei GitLab), in höchstens drei Zeilen. [`wayfinder`](https://github.com/mattpocock/skills/blob/main/docs/engineering/wayfinder.md) plant ein Vorhaben, das größer ist als eine Sitzung, als Karte von Entscheidungs-Issues im Repo.
+Einmal pro Sitzung als letzter Schritt nach `einrichten` oder `repo` (nicht bei GitLab). Prüfe mit `claude plugin list`, ob `mattpocock-skills` installiert ist.
 
-- `mattpocock-skills` laut `claude plugin list` nicht installiert: empfiehl die [Skills von Matt Pocock](https://github.com/mattpocock/skills), besonders `wayfinder`, und biete `claude plugins install mattpocock-skills` an (verfügbar nach einem Neustart).
-- Installiert: sag, dass der Betreiber ein großes Vorhaben mit `/mattpocock-skills:wayfinder` planen kann.
+**Nicht installiert:** Erkläre in höchstens vier Zeilen, was [`wayfinder`](https://github.com/mattpocock/skills/blob/main/docs/engineering/wayfinder.md) aus den [Skills von Matt Pocock](https://github.com/mattpocock/skills) bringt, und frag dann, ob es installiert werden soll (Vorschlag: ja). Die Vorteile:
+
+- **Große Vorhaben:** Es plant Arbeit, die für eine Sitzung zu groß ist, und klärt den Weg, bevor gebaut wird.
+- **Nichts geht verloren:** Karte und Entscheidungen liegen als Issues im Repo, jede neue Sitzung setzt dort an.
+- **Klare Reihenfolge:** Offene Fragen werden als Tickets einzeln entschieden, Blocker bleiben sichtbar.
+
+Bei Ja: `claude plugin install mattpocock-skills`, verfügbar nach einem Neustart. Bei Nein: Frag in dieser Sitzung nicht noch einmal.
+
+**Installiert:** Sag in einer Zeile, dass der Betreiber ein großes Vorhaben mit `/mattpocock-skills:wayfinder` planen kann.
 
 Beide Skills startet nur der Betreiber; du kannst sie nicht aufrufen (`disable-model-invocation`). Vor dem ersten Einsatz in einem Repo tippt er einmal `/mattpocock-skills:setup-matt-pocock-skills`. Es kennt Forgejo und Gitea nicht: Bei der Frage nach dem Issue-Tracker wählt er **Other** und gibt diesen Absatz an, den du mit den Werten aus `repo` füllst und ihm zum Einfügen zeigst:
 
