@@ -25,6 +25,17 @@ Jeder Aufruf gibt ein JSON-Objekt aus: bei `"ok": true` das Ergebnis in `result`
 - **Instanz wählen:** Ist ein Befehl nur auf einer eingerichteten Instanz möglich (laut `uebersicht`), nimm sie und übergib `--instanz`. Frag nur, wenn mehrere passen.
 - **Verzeichnis wählen:** Standard ist das aktuelle Verzeichnis, wenn es noch kein `origin` hat; sonst `<übergeordnetes Verzeichnis>/<repo-name>`.
 
+## Erster Start: Abhängigkeiten
+
+Gibt es `~/.config/gitlink/deps-ok` nicht, rufst du vor `uebersicht` bzw. `einrichten` zuerst `pruefen` auf. Ebenso, wenn ein Befehl mit `cmd_error` scheitert, weil ein Programm fehlt („not found“, „No such file“); das Skript hat die Markierung dann schon entfernt.
+
+1. `pruefen`. `result.dependencies` nennt je Abhängigkeit `found`, `version`, `needed_for` (`always`, `admin` für den Admin-Modus, `install` für `installieren`), `install` (Befehl für dieses System oder `null`) und `admin` (braucht `sudo` bzw. Administratorrechte).
+2. Fehlt nichts mit `needed_for` `always` oder `admin`: keine Rückfrage, weiter mit dem eigentlichen Befehl. Abhängigkeiten mit `install` sprichst du nur an, wenn der Betreiber Forgejo installieren will.
+3. Sonst **eine** Frage, die alle fehlenden zusammen nennt, je mit dem Befehl und dem Hinweis, ob er `sudo` bzw. Adminrechte braucht; Vorschlag: installieren. Fehlt ein Befehl (`install` ist `null`), gib `hint` weiter.
+4. Bei ausdrücklichem Ja: `pruefen --installieren <name> …`. Das Skript prüft danach selbst erneut. `result.installed` nennt, was installiert wurde. Was nur mit Passwort für `sudo` oder als Administrator geht, steht in `result.manual`: Schlag dem Betreiber vor, es selbst mit `! <befehl>` auszuführen (unter Windows in einer PowerShell als Administrator), und ruf danach `pruefen` erneut auf.
+
+Ist `result.marker` gesetzt, überspringt der nächste Start die Prüfung.
+
 ## Ohne Unterbefehl
 
 Rufe `uebersicht` auf. Zeige je Instanz Plattform und Adresse und darunter **nur** die Befehle aus `result.instances[].commands` mit ihrer `description`, dazu `result.other`. Frag dann, was der Betreiber tun will.

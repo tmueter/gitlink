@@ -42,6 +42,8 @@ Die Entscheidungen hinter der Spezifikation sind als geschlossene Issues zweier 
 - Konto-Modus: ein Konto, in dem du einen SSH-Schlüssel eintragen kannst, und SSH-Zugang zur Plattform.
 - Für Clients auf anderen Rechnern: SSH-Zugang zum Host der Instanz.
 
+Beim ersten Start prüft der Skill diese Voraussetzungen (`gitlink.py pruefen`) und merkt sich das Ergebnis in `~/.config/gitlink/deps-ok`. Fehlt etwas, nennt er es in einer Frage und installiert es auf Wunsch selbst: unter Linux mit `apt`, `dnf`, `pacman` oder `zypper`, unter macOS mit Homebrew (ohne Homebrew Git über `xcode-select --install`), unter Windows mit `winget`. Befehle, die `sudo` oder Administratorrechte brauchen, führt er nur nach ausdrücklicher Zustimmung aus; verlangt `sudo` ein Passwort, gibt er den Befehl zum Selbst-Ausführen aus.
+
 forgejo-mcp und gitea-mcp müssen nicht vorab installiert sein. Fehlen sie, lädt der Skill die aktuelle Version aus den Releases des jeweiligen Projekts nach `~/.local/bin` und prüft die SHA-256-Prüfsumme.
 
 ## Installation
@@ -71,6 +73,7 @@ In Claude Code genügt eine Aufforderung in eigenen Worten, zum Beispiel „Rich
 | `/gitlink abhaengigkeit` bzw. `/gitlink dependency` | Setzt, entfernt oder listet Abhängigkeiten zwischen Issues. |
 | `/gitlink archivieren` bzw. `/gitlink archive` | Macht ein Repository schreibgeschützt; lässt sich wieder aufheben. |
 | `/gitlink löschen` bzw. `/gitlink delete` | Löscht ein Repository nach ausdrücklicher Bestätigung, auf Wunsch samt verbundenem lokalem Verzeichnis. Das Verzeichnis wird nur gelöscht, wenn es auf dieses Repository zeigt und keine ungesicherten Änderungen oder ungepushten Commits enthält. |
+| `/gitlink pruefen` bzw. `/gitlink check` | Prüft Python, Git, den OpenSSH-Client, Claude Code und Docker und installiert fehlende auf Wunsch. Läuft beim ersten Start von selbst. |
 | `/gitlink widerrufen` bzw. `/gitlink revoke` | Entzieht einem einzelnen Claude-Client den Zugriff, indem Token und SSH-Schlüssel gelöscht werden. Andere Clients bleiben unberührt. |
 
 Als letzten Schritt von `einrichten` und `repo` erklärt der Skill kurz die Vorteile von [`wayfinder`](https://github.com/mattpocock/skills/blob/main/docs/engineering/wayfinder.md) aus den [Skills von Matt Pocock](https://github.com/mattpocock/skills) und fragt, ob das Plugin installiert werden soll. `wayfinder` plant große Vorhaben als Karte von Entscheidungs-Issues im Repo, sodass jede Sitzung dort ansetzt. Ist das Plugin schon da, weist der Skill nur auf `wayfinder` hin. `/mattpocock-skills:wayfinder` und das vorher einmal je Repo nötige `/mattpocock-skills:setup-matt-pocock-skills` startest du selbst; Claude kann sie nicht aufrufen. Weil das Setup Forgejo und Gitea nicht kennt, gibt der Skill dir einen fertigen Absatz für die Tracker-Option „Other“ mit.
