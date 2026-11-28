@@ -19,17 +19,17 @@ Führe (b) nur nach ausdrücklichem Ja aus.
 
 Hat der Betreiber SSH-Zugang zum Rechner der Instanz: `einrichten --url <adresse auf jenem rechner, meist http://localhost:3000> --ssh-host <host>`. Das Skript arbeitet dann über SSH und einen Tunnel.
 
-## GitLab: SSH-Port
+## SSH-Port im Konto-Modus
 
-Lehnt GitLab den eingetragenen Schlüssel ab, läuft sein Git-Zugang meist auf einem anderen Port oder Host (z. B. GitLab im Container; Port 22 ist dann der Login des Servers). Lass dir die URL unter **Code → Clone with SSH** eines Projekts nennen und wiederhole `einrichten` mit `--ssh-port` bzw. `--ssh-hostname`. Das Skript pinnt die Host-Keys neu; zeig die neuen Fingerprints zum Vergleich.
+Lehnt die Plattform den eingetragenen Schlüssel ab, läuft ihr Git-Zugang meist auf einem anderen Port oder Host (z. B. GitLab im Container; Port 22 ist dann der Login des Servers; Bitbucket Data Center nutzt standardmäßig 7999). Lass dir die SSH-Clone-URL eines Repos nennen und wiederhole `einrichten` mit `--ssh-port` bzw. `--ssh-hostname`. Das Skript pinnt die Host-Keys neu; zeig die neuen Fingerprints zum Vergleich.
 
 ## Anmelde-Proxy
 
-`auth_proxy`: Vor der Instanz steht ein Proxy mit eigener Anmeldung (z. B. Microsoft Entra). Kein Token hilft dagegen. Frag nach einem Zugang ohne Proxy: VPN mit interner Adresse, oder für Forgejo/Gitea ein Rechner im Netz der Instanz (`--ssh-host`). Für GitLab genügt SSH: `--plattform gitlab`, ggf. mit `--ssh-hostname <interne adresse>`.
+`auth_proxy`: Vor der Instanz steht ein Proxy mit eigener Anmeldung (z. B. Microsoft Entra). Kein Token hilft dagegen. Frag nach einem Zugang ohne Proxy: VPN mit interner Adresse, oder für Forgejo/Gitea ein Rechner im Netz der Instanz (`--ssh-host`). Im Konto-Modus genügt SSH: `--plattform <plattform>`, ggf. mit `--ssh-hostname <interne adresse>`.
 
 ## Interne Zertifizierungsstelle
 
-Scheitert HTTPS an einem unbekannten Zertifikat (die Instanz wird dann per HTTP nicht erkannt), frag nach dem Zertifikat der internen Stelle als PEM-Datei und übergib `--ca-cert <datei>`. Es gilt nur für diese Instanz. Bei GitLab ist das unnötig, weil dort nur SSH genutzt wird.
+Scheitert HTTPS an einem unbekannten Zertifikat (die Instanz wird dann per HTTP nicht erkannt), frag nach dem Zertifikat der internen Stelle als PEM-Datei und übergib `--ca-cert <datei>`. Es gilt nur für diese Instanz. Im Konto-Modus ist das unnötig, weil dort nur SSH genutzt wird. Unter Windows ignorieren forgejo-mcp und gitea-mcp `SSL_CERT_FILE` [Unsicher]; dann muss das Zertifikat in den Windows-Zertifikatsspeicher (Benutzer, „Vertrauenswürdige Stammzertifizierungsstellen“).
 
 ## Fehlercodes
 
@@ -46,13 +46,19 @@ Scheitert HTTPS an einem unbekannten Zertifikat (die Instanz wird dann per HTTP 
 | `confirm_mismatch` | Bestätigung erneut einholen; `--bestaetigen` muss genau den Repo-Namen tragen. |
 | `instance_data_missing` | Siehe [Instanz ohne Daten](#instanz-ohne-daten). |
 | `config_not_found` | Frag nach dem Pfad der `app.ini` im Container (oft in der Compose-Datei zu sehen); `--config`. |
-| `no_admin_access` | Frag nach dem Container (`--container`) oder dem CLI-Aufruf der Plattform (`--admin-exec`). |
+| `no_admin_access` | Frag nach dem Container (`--container`) oder dem CLI-Aufruf der Plattform (`--admin-exec`); ohne Admin-Zugang biete `--konto` an. |
 | `ssh_unreachable` | Frag, ob der Zugang (z. B. VPN) steht und wie die interne Adresse lautet (`--ssh-hostname`). |
-| `gitlab_unsupported` | Bei GitLab gibt es nur `einrichten`, `verbinden` und `widerrufen`. |
-| `unsupported_platform` | Unter der Adresse läuft weder Forgejo noch Gitea noch GitLab; frag nach der richtigen. Ist die Plattform bekannt, `--plattform`. |
+| `account_unsupported` | Im Konto-Modus gibt es nur `einrichten`, `verbinden` und `widerrufen`. |
+| `unsupported_platform` | Die Plattform ist nicht erkennbar; frag nach ihr (`--plattform`, für beliebige Server `git`) oder nach der richtigen Adresse. |
 | `insecure_url` | Unverschlüsseltes HTTP über das Netz: frag nach `--ssh-host` oder einer HTTPS-Adresse. |
 | `client_required` | Frag, welcher Client aus `details.clients` widerrufen werden soll (eigener: `details.this_client`). |
 | `client_unknown` | Der genannte Client ist unbekannt; zeig `details.clients` und frag erneut. |
 | `auth_proxy` | Siehe [Anmelde-Proxy](#anmelde-proxy). |
 | `port_busy` | Siehe [Installation](#installation). |
 | alle anderen (z. B. `no_docker`, `api_error`, `cmd_error`, `mcp_download`) | Die `message` erklärt die Ursache; gib sie in einem Satz weiter, schlag ein bis zwei einfache Lösungen vor und frag, welche. |
+
+## Windows und macOS
+
+- **Windows:** Der Starter des MCP-Servers ist `start-mcp.py`; Claude Code ruft ihn über den Python-Interpreter auf, mit dem `einrichten` lief. Wird Python später verschoben oder neu installiert, `einrichten` wiederholen. Ein SSH-Tunnel (`--ssh-host`) läuft dort als Kindprozess des MCP-Servers statt über `ControlMaster`. `installieren` braucht Docker Desktop.
+- **Windows, SSH:** Git für Windows nutzt sein eigenes `ssh`, das dieselben Dateien unter `%USERPROFILE%\.ssh` liest. Meldet `ssh` „Bad permissions“, hat der Ordner fremde Leserechte; der Betreiber entfernt sie in den Eigenschaften des Ordners.
+- **macOS:** wie Linux; `installieren` braucht Docker Desktop oder Colima.

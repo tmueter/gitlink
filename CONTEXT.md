@@ -1,11 +1,11 @@
 # gitlink
 
-Zero-Touch-Integration zwischen einer selbst betriebenen Instanz (Forgejo, Gitea, GitLab) und Claude-Clients: Claude kann mit der Forge arbeiten, ohne dass ein Mensch Schlüssel, Tokens oder Remotes von Hand überträgt.
+Zero-Touch-Integration zwischen einer Git-Plattform (Forgejo, Gitea, GitLab, GitHub, Bitbucket, Azure DevOps, jeder Git-Server per SSH) und Claude-Clients unter Linux, macOS und Windows: Claude kann mit der Forge arbeiten, ohne dass ein Mensch Schlüssel, Tokens oder Remotes von Hand überträgt.
 
 ## Sprache
 
 **Instanz**:
-Ein selbst betriebener Server mit Forgejo, Gitea oder GitLab, den der Betreiber für den eigenen Gebrauch betreibt.
+Ein Server einer Plattform, mit dem der Skill Claude verbindet: selbst betrieben oder ein öffentlicher Dienst wie github.com.
 _Vermeiden_: Server, Forge (wenn die konkrete Installation gemeint ist)
 
 **Betreiber**:
@@ -43,10 +43,17 @@ _Vermeiden_: Projekt im Sinne des Arbeitsverzeichnisses oder des Vorhabens
 Die automatische Gruppierung der Issues eines Repos; der Skill legt ihn an, und Claude ordnet jedes neue Issue ihm zu.
 
 **Plattform**:
-Die Software einer Instanz: Forgejo, Gitea oder GitLab. Der Skill erkennt sie selbst.
+Die Software einer Instanz: Forgejo, Gitea, GitLab, GitHub, Bitbucket, Azure DevOps oder `git` (jeder andere Server per SSH). Der Skill erkennt sie selbst, öffentliche Dienste am Hostnamen.
+
+**Konto-Modus**:
+Die Verbindung nur über das Konto des Betreibers per SSH-Schlüssel, ohne Bot-Konto, Token und MCP-Server. Gilt für alle Plattformen außer Forgejo und Gitea mit Admin-Zugang.
+_Vermeiden_: GitLab-Modus
+
+**Admin-Modus**:
+Die Verbindung über ein Bot-Konto mit Token und MCP-Server; nur bei Forgejo und Gitea mit Admin-Zugang.
 
 **Zero-Touch**:
-Erfordert vom Betreiber keine manuelle Handlung über den Skill-Aufruf, die Rückfragen des Skills und das Anlegen des Projektboards hinaus; bei GitLab zusätzlich das einmalige Ablegen eines Admin-Tokens.
+Erfordert vom Betreiber keine manuelle Handlung über den Skill-Aufruf, die Rückfragen des Skills und das Anlegen des Projektboards hinaus; im Konto-Modus zusätzlich das Eintragen des öffentlichen Schlüssels im eigenen Konto.
 
 ## Beziehungen
 

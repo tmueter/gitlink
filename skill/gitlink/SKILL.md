@@ -1,15 +1,17 @@
 ---
 name: gitlink
-description: Forgejo/Gitea/GitLab + Claude einrichten / set up Forgejo, Gitea or GitLab for Claude. Use when the user wants to connect Claude to a Forgejo, Gitea or self-hosted GitLab instance (einrichten, setup, install Forgejo), create a repository or connect a directory to an existing one (Repo anlegen, verbinden, create repo, connect), set issue dependencies (Abhängigkeit, blocked by), archive or delete a repository (archivieren, löschen, archive, delete), or revoke a Claude client's access (widerrufen, revoke).
+description: Forgejo/Gitea/GitLab/GitHub/Bitbucket/Azure DevOps + Claude einrichten / set up any Git platform for Claude. Use when the user wants to connect Claude to Forgejo, Gitea, GitLab, GitHub, Bitbucket, Azure DevOps or any other Git server over SSH (einrichten, setup, install Forgejo, anmelden, login), create a repository or connect a directory to an existing one (Repo anlegen, verbinden, create repo, connect), set issue dependencies (Abhängigkeit, blocked by), archive or delete a repository (archivieren, löschen, archive, delete), or revoke a Claude client's access (widerrufen, revoke).
 ---
 
 # gitlink
 
-Der Skill verbindet Claude mit einer Instanz von Forgejo, Gitea oder selbst gehostetem GitLab. Alles Deterministische erledigt das Skript `gitlink.py` im Basisverzeichnis dieses Skills; du stellst die Rückfragen und rufst es auf:
+Der Skill verbindet Claude mit einer Git-Plattform. Bei Forgejo und Gitea mit Admin-Zugang richtet er ein Bot-Konto mit Token und MCP-Server ein (**Admin-Modus**). Bei allen anderen Plattformen, die schon laufen (GitLab, GitHub, Bitbucket, Azure DevOps, jeder Git-Server per SSH, Forgejo/Gitea ohne Admin-Zugang), meldet er nur das Konto des Betreibers per SSH-Schlüssel an (**Konto-Modus**). Alles Deterministische erledigt das Skript `gitlink.py` im Basisverzeichnis dieses Skills; du stellst die Rückfragen und rufst es auf:
 
 ```
 python3 <basisverzeichnis>/gitlink.py --lang <de|en> <unterbefehl> [optionen]
 ```
+
+Unter Windows heißt der Interpreter meist `py -3` oder `python` statt `python3`. Das Skript läuft unter Linux, macOS und Windows; nötig sind Python 3.8+, Git und der OpenSSH-Client im `PATH`.
 
 Jeder Aufruf gibt ein JSON-Objekt aus: bei `"ok": true` das Ergebnis in `result` und Hinweise in `warnings`, bei `"ok": false` einen `error` mit `details`. Geheimnisse (Tokens, Passwörter, private Schlüssel) liest und zeigst du nie; das Skript nennt nur Pfade. Öffentliche Schlüssel und Fingerprints darfst du zeigen.
 
@@ -29,23 +31,23 @@ Rufe `uebersicht` auf. Zeige je Instanz Plattform und Adresse und darunter **nur
 
 ## einrichten / setup
 
-1. `finden --dir <verzeichnis>`. Eine Instanz: weiter. Mehrere: frag, welche. Keine: frag in einer Frage nach der Adresse oder ob Forgejo installiert werden soll ([Sonderfälle](sonderfaelle.md#installation)). Trägt eine Instanz `data_missing`: [Sonderfälle](sonderfaelle.md#instanz-ohne-daten).
-2. `einrichten --url <url>`; bei GitLab zusätzlich `--plattform gitlab`.
+1. `finden --dir <verzeichnis>`. Eine Instanz: weiter. Mehrere: frag, welche. Keine: frag in einer Frage nach der Adresse (z. B. `github.com`, `gitlab.com`, `bitbucket.org`, `dev.azure.com/<org>` oder die eigene Instanz) oder ob Forgejo installiert werden soll ([Sonderfälle](sonderfaelle.md#installation)). Trägt eine Instanz `data_missing`: [Sonderfälle](sonderfaelle.md#instanz-ohne-daten).
+2. `einrichten --url <url>`. Die Plattform erkennt das Skript selbst; scheitert das (`unsupported_platform`), frag nach ihr und übergib `--plattform <forgejo|gitea|gitlab|github|bitbucket|bitbucket-server|azure|git>` (`git` für jeden anderen Server per SSH). Bei Forgejo/Gitea ohne Admin-Zugang (`no_admin_access`) frag, ob nur das eigene Konto verbunden werden soll (`--konto`).
 3. Je nach Ergebnis:
    - `missing_repos` nicht leer (Forgejo/Gitea): frag einmal, welche Repos Claude nutzen darf (Vorschlag: alle), dann `freigeben <repo> …`.
-   - `ssh_key_required` (GitLab): zeig `details.public_key`, `details.title`, den Link `details.add_key_url` und `details.host_key_fingerprints` zum Vergleich mit `<url>/help/instance_configuration`; bitte den Betreiber, den Schlüssel einzutragen und die Fingerprints zu bestätigen. Danach `einrichten` wiederholen. Kommt der Fehler trotz eingetragenem Schlüssel erneut: [Sonderfälle](sonderfaelle.md#gitlab-ssh-port).
+   - `ssh_key_required` bzw. `ssh_key_required_generic` (Konto-Modus): zeig `details.public_key`, `details.title`, den Link `details.add_key_url` (falls vorhanden) und `details.host_key_fingerprints`; enthält `details.warnings` einen TOFU-Hinweis, bitte um Vergleich mit der dort genannten Quelle. Der Betreiber trägt den Schlüssel ein (das ist die einzige Anmeldung); danach `einrichten` wiederholen. Kommt der Fehler trotz eingetragenem Schlüssel erneut: [Sonderfälle](sonderfaelle.md#ssh-port-im-konto-modus).
    - jeder andere Fehler: [Sonderfälle](sonderfaelle.md#fehlercodes).
-4. Kurz zusammenfassen (Plattform, Konto bzw. Bot, SSH-Alias, MCP-Server). Den MCP-Server hat das Skript schon selbst getestet (`result.mcp_check`: Server, Anzahl Tools, angemeldetes Konto); nenne das Ergebnis in einer Zeile und teste nicht von Hand nach. Seine Tools stehen dir erst nach einem Neustart von Claude Code zur Verfügung. Ein erneutes `einrichten` prüft alles noch einmal, auch den MCP-Server.
-5. Zum Schluss [Empfehlung](#empfehlung), außer bei GitLab.
+4. Kurz zusammenfassen (Plattform, Konto bzw. Bot, SSH-Alias, MCP-Server). Im Konto-Modus gibt es keinen MCP-Server; Schritt 4 endet nach dem Konto. Den MCP-Server hat das Skript schon selbst getestet (`result.mcp_check`: Server, Anzahl Tools, angemeldetes Konto); nenne das Ergebnis in einer Zeile und teste nicht von Hand nach. Seine Tools stehen dir erst nach einem Neustart von Claude Code zur Verfügung. Ein erneutes `einrichten` prüft alles noch einmal, auch den MCP-Server.
+5. Zum Schluss [Empfehlung](#empfehlung), außer im Konto-Modus.
 
 ## verbinden / connect
 
 Verbindet ein Verzeichnis mit einem bestehenden Repo. Bei Forgejo/Gitea trägt das Skript den Bot dabei selbst ein.
 
-1. Frag in einer Frage nach dem Repo (`eigentümer/name`, bei GitLab auch `gruppe/…/name`) und schlag das Verzeichnis vor.
+1. Frag in einer Frage nach dem Repo (`eigentümer/name`; GitLab auch `gruppe/…/name`, Azure DevOps `org/projekt/name`, Bitbucket Data Center `PROJEKT/name`) und schlag das Verzeichnis vor.
 2. `verbinden --repo <pfad> --dir <verzeichnis>`. Bei `git_identity_missing`: siehe [Git-Identität](#git-identität).
 
-**Bei GitLab gilt danach:** Du leistest nur Hilfestellung. `git commit` und `git push` nur auf ausdrückliche Anforderung, keine Änderungen auf GitLab selbst. Die Regel steht auch in der `CLAUDE.md` des Verzeichnisses.
+**Im Konto-Modus gilt danach:** Du arbeitest mit dem Konto des Betreibers und leistest nur Hilfestellung. `git commit` und `git push` nur auf ausdrückliche Anforderung, keine Änderungen auf der Plattform selbst. Die Regel steht auch in der `CLAUDE.md` des Verzeichnisses. Ein vorhandenes `gh`, `glab` oder `az` nutzt du nur, wenn der Betreiber es ausdrücklich verlangt.
 
 ## repo (Forgejo, Gitea)
 
@@ -75,11 +77,11 @@ Eine Frage: „Repo `<repo>` samt Issues endgültig löschen? Lokales Verzeichni
 
 ## widerrufen / revoke
 
-`widerrufen` ohne `--client` listet in `details.clients` die Clients und in `details.this_client` den eigenen. Frag, welcher; für den eigenen zusätzlich `--lokal`. Bei GitLab gibt es nur den eigenen; das Skript nennt den Link, unter dem der Betreiber den Schlüssel in GitLab entfernt.
+`widerrufen` ohne `--client` listet in `details.clients` die Clients und in `details.this_client` den eigenen. Frag, welcher; für den eigenen zusätzlich `--lokal`. Im Konto-Modus gibt es nur den eigenen; das Skript nennt den Link, unter dem der Betreiber den Schlüssel auf der Plattform entfernt.
 
 ## Empfehlung
 
-Einmal pro Sitzung als letzter Schritt nach `einrichten` oder `repo` (nicht bei GitLab). Prüfe mit `claude plugin list`, ob `mattpocock-skills` installiert ist.
+Einmal pro Sitzung als letzter Schritt nach `einrichten` oder `repo` (nicht im Konto-Modus). Prüfe mit `claude plugin list`, ob `mattpocock-skills` installiert ist.
 
 **Nicht installiert:** Erkläre in höchstens vier Zeilen, was [`wayfinder`](https://github.com/mattpocock/skills/blob/main/docs/engineering/wayfinder.md) aus den [Skills von Matt Pocock](https://github.com/mattpocock/skills) bringt, und frag dann, ob es installiert werden soll (Vorschlag: ja). Die Vorteile:
 
