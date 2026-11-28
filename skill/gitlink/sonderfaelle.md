@@ -21,7 +21,7 @@ Hat der Betreiber SSH-Zugang zum Rechner der Instanz: `einrichten --url <adresse
 
 ## SSH-Port im Konto-Modus
 
-Lehnt die Plattform den eingetragenen Schlüssel ab, läuft ihr Git-Zugang meist auf einem anderen Port oder Host (z. B. GitLab im Container; Port 22 ist dann der Login des Servers; Bitbucket Data Center nutzt standardmäßig 7999). Lass dir die SSH-Clone-URL eines Repos nennen und wiederhole `einrichten` mit `--ssh-port` bzw. `--ssh-hostname`. Das Skript pinnt die Host-Keys neu; zeig die neuen Fingerprints zum Vergleich.
+Lehnt die Plattform den eingetragenen Schlüssel ab, läuft ihr Git-Zugang meist auf einem anderen Port oder Host (z. B. GitLab im Container; Port 22 ist dann der Login des Servers; Bitbucket Data Center nutzt standardmäßig 7999). Lass dir die SSH-Clone-URL eines Repos nennen (`benutzer@host:pfad`; weicht der Benutzer von `git` ab, `--ssh-user`) und wiederhole `einrichten` mit `--ssh-port` bzw. `--ssh-hostname`. Das Skript pinnt die Host-Keys neu; zeig die neuen Fingerprints zum Vergleich.
 
 ## Anmelde-Proxy
 
@@ -48,6 +48,7 @@ Scheitert HTTPS an einem unbekannten Zertifikat (die Instanz wird dann per HTTP 
 | `config_not_found` | Frag nach dem Pfad der `app.ini` im Container (oft in der Compose-Datei zu sehen); `--config`. |
 | `no_admin_access` | Frag nach dem Container (`--container`) oder dem CLI-Aufruf der Plattform (`--admin-exec`); ohne Admin-Zugang biete `--konto` an. |
 | `ssh_unreachable` | Frag, ob der Zugang (z. B. VPN) steht und wie die interne Adresse lautet (`--ssh-hostname`). |
+| `mode_switch` | Die Instanz läuft mit Bot; erst `widerrufen --client <client> --lokal`, dann `einrichten --konto`. Nur nach ausdrücklichem Ja. |
 | `account_unsupported` | Im Konto-Modus gibt es nur `einrichten`, `verbinden` und `widerrufen`. |
 | `unsupported_platform` | Die Plattform ist nicht erkennbar; frag nach ihr (`--plattform`, für beliebige Server `git`) oder nach der richtigen Adresse. |
 | `insecure_url` | Unverschlüsseltes HTTP über das Netz: frag nach `--ssh-host` oder einer HTTPS-Adresse. |

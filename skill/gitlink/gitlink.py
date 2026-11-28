@@ -238,6 +238,10 @@ MSG = {
         "de": "Trage den öffentlichen Schlüssel dieses Clients in deinem {label}-Konto ein: {url} (Titel `{title}`). Danach `einrichten` erneut ausführen.",
         "en": "Add this client's public key to your {label} account: {url} (title `{title}`). Then run `setup` again.",
     },
+    "mode_switch": {
+        "de": "Die Instanz {inst} ist mit Bot-Konto und Token eingerichtet. Lösung: zuerst `widerrufen --client {client} --lokal` (entzieht dem Bot den Zugriff), dann `einrichten --konto`.",
+        "en": "The instance {inst} is set up with a bot account and token. Fix: first run `revoke --client {client} --local` (removes the bot's access), then `setup --account`.",
+    },
     "ssh_unreachable": {
         "de": "SSH auf {host}:{port} ist nicht erreichbar ({err}). Ist der Name intern auflösbar? Sonst die interne Adresse mit `--ssh-hostname` angeben.",
         "en": "SSH on {host}:{port} is not reachable ({err}). Does the name resolve internally? Otherwise give the internal address with `--ssh-hostname`.",
@@ -778,10 +782,11 @@ class Tunnel:
     def __enter__(self):
         argv = ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
                 "-L", f"127.0.0.1:{self.local_port}:localhost:{self.remote_port}", self.ssh_host]
-        err = tempfile.TemporaryFile()
+        self.err = err = tempfile.TemporaryFile()
         try:
             self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err)
         except OSError as e:
+            err.close()
             raise Fail("cmd_error", cmd=shlex.join(argv[:4]), err=str(e))
         deadline = time.time() + self.timeout
         while not port_open(self.local_port, 0.5):
@@ -800,6 +805,9 @@ class Tunnel:
                 self.proc.wait(5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+        if getattr(self, "err", None):
+            self.err.close()
+            self.err = None
 
 
 def ssh_resolved(ssh_host):
@@ -898,6 +906,7 @@ import time
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 ARGV = {argv!r}
+LOCAL = "127.0.0.1:%d" % {lport!r} if {lport!r} else None
 ENV = {env!r}
 TOKEN_ENV = {token_env!r}
 TOKEN_FILE_ENV = {token_file_env!r}
@@ -920,13 +929,21 @@ if TOKEN_ENV:
 if TOKEN_FILE_ENV:
     env[TOKEN_FILE_ENV] = token
 tunnel = None
-if TUNNEL and not port_open(TUNNEL[1]):
-    host, lport, rport = TUNNEL
+if TUNNEL:
+    # Jeder Start bekommt einen eigenen freien Port; so beendet keine Sitzung den Tunnel einer anderen.
+    host, _, rport = TUNNEL
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        lport = s.getsockname()[1]
+    ARGV = [a.replace(LOCAL, "127.0.0.1:%d" % lport) for a in ARGV]
     tunnel = subprocess.Popen(["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
                                "-L", "127.0.0.1:%d:localhost:%d" % (lport, rport), host],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     deadline = time.time() + 30
-    while not port_open(lport) and tunnel.poll() is None and time.time() < deadline:
+    while not port_open(lport):
+        if tunnel.poll() is not None or time.time() > deadline:
+            tunnel.kill()
+            sys.exit("{name}: SSH-Tunnel zu %s kam nicht zustande / SSH tunnel to %s failed" % (host, host))
         time.sleep(0.2)
 try:
     sys.exit(subprocess.call(ARGV, env=env))
@@ -959,6 +976,7 @@ def write_starter(inst, cfg, spec):
     if WINDOWS:
         tunnel = (cfg["ssh_host"], cfg["mcp_port"], cfg["web_port"]) if cfg.get("ssh_host") else None
         content = STARTER_PY.format(name=NAME, inst=inst, argv=list(spec["argv"]), env=env, tunnel=tunnel,
+                                    lport=cfg.get("mcp_port") if tunnel else None,
                                     token_env=spec.get("token_env"), token_file_env=spec.get("token_file_env"))
     else:
         prelude = ""
@@ -1381,7 +1399,7 @@ ACCOUNT_PRODUCTS = {
     "github": {"label": "GitHub", "keys": "{url}/settings/keys", "greeting": r"Hi ([\w.-]+)! You've successfully authenticated",
                "fingerprints": "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints"},
     "bitbucket": {"label": "Bitbucket", "keys": "https://bitbucket.org/account/settings/ssh-keys/",
-                  "greeting": r"logged in as ([\w.-]+)", "fingerprints": "https://bitbucket.org/site/ssh"},
+                  "greeting": r"logged in as ([\w-]+(?:\.[\w-]+)*)", "fingerprints": "https://bitbucket.org/site/ssh"},
     "bitbucket-server": {"label": "Bitbucket Data Center", "keys": "{url}/plugins/servlet/ssh/account/keys",
                          "ssh_port": 7999, "remote": "ssh"},
     # Azure DevOps nimmt nur RSA-Schlüssel an.
@@ -1393,6 +1411,9 @@ ACCOUNT_PRODUCTS = {
 }
 HOSTED = {"github.com": "github", "gitlab.com": "gitlab", "bitbucket.org": "bitbucket", "dev.azure.com": "azure",
           "ssh.dev.azure.com": "azure", "codeberg.org": "forgejo", "gitea.com": "gitea"}
+# Antworten nach erfolgreicher Anmeldung, wenn der Server nur die Shell verweigert (ssh endet dann teils mit 255).
+SSH_AUTHENTICATED = ("Shell access is not supported", "shell request failed", "Interactive git shell is not enabled",
+                     "does not provide shell access", "successfully authenticated")
 SSH_UNREACHABLE = ("Could not resolve", "Connection refused", "timed out", "No route to host", "Network is unreachable",
                    "Host key verification failed", "Connection closed", "Connection reset", "kex_exchange")
 
@@ -1420,6 +1441,8 @@ def default_ssh_hostname(plat, host):
 
 def account_remote(cfg, repo):
     """Remote-URL über den SSH-Alias; `repo` ist eigentümer/name, gruppe/…/name bzw. org/projekt/name."""
+    if is_account(cfg) and cfg.get("platform") == "git":  # Pfad wie angegeben; absolut bleibt absolut
+        return f"ssh://{cfg['ssh_alias']}{repo}" if repo.startswith("/") else f"{cfg['ssh_alias']}:{repo}"
     repo = repo.strip("/")
     repo = repo[:-4] if repo.endswith(".git") else repo
     form = ACCOUNT_PRODUCTS.get(cfg.get("platform"), {}).get("remote") if is_account(cfg) else None
@@ -1440,6 +1463,8 @@ def account_ssh_user(plat, ssh_alias, host, port):
         return True, m.group(1)
     if "Permission denied" in out:
         return False, None
+    if any(e in out for e in SSH_AUTHENTICATED):
+        return True, None
     # ssh meldet eigene Fehler mit 255; jede andere Antwort kommt vom Server, der den Schlüssel angenommen hat.
     if p.returncode == 255 or any(e in out for e in SSH_UNREACHABLE):
         raise Fail("ssh_unreachable", {"host": host, "port": port}, host=host, port=port, err=out.strip()[-200:] or "-")
@@ -1448,7 +1473,10 @@ def account_ssh_user(plat, ssh_alias, host, port):
 
 def trusted_host_keys(plat, url):
     """Host-Keys aus einer HTTPS-Quelle des Anbieters (GitHub, Bitbucket Cloud); None, wenn es keine gibt."""
-    host = urllib.parse.urlparse(url).hostname
+    u = urllib.parse.urlparse(url)
+    host = u.hostname
+    if u.scheme != "https":  # über HTTP könnte jeder Host-Keys unterschieben
+        return None
     try:
         if plat == "github":
             status, data = get_json("https://api.github.com/meta" if host == "github.com" else url + "/api/v3/meta", 10)
@@ -1500,9 +1528,12 @@ def setup_account(args, cfg, inst, client, warnings):
         update_known_hosts(inst, keys)
         cfg["host_keys"] = fingerprints(keys)
         cfg["pinned"] = [hostname, port]
-    update_ssh_config(inst, hostname, port, keyfile)
-    cfg.pop("bot", None)
-    cfg.update({"ssh_alias": alias(inst), "ssh_hostname": hostname, "ssh_port": port, "mode": "konto"})
+    ssh_user = args.ssh_user or cfg.get("ssh_user") or "git"
+    update_ssh_config(inst, hostname, port, keyfile, user=ssh_user)
+    for key in ("bot", "container", "admin_exec", "config", "mcp_server", "mcp_port", "mcp_url", "token_name"):
+        cfg.pop(key, None)
+    cfg.update({"ssh_alias": alias(inst), "ssh_hostname": hostname, "ssh_port": port, "ssh_user": ssh_user,
+                "mode": "konto"})
     save_config(inst, cfg)
     authenticated, account = account_ssh_user(plat, alias(inst), hostname, port)
     if not authenticated:
@@ -1620,7 +1651,11 @@ def cmd_discover(args):
             add(m.group(1), "git-remote")
         m = re.match(r"(?:ssh://)?[^@/]+@([^:/]+)[:/]", remote)  # git@github.com:… bzw. ssh://git@host/…
         if m and hosted_platform("https://" + m.group(1)):
-            add("https://" + m.group(1).replace("ssh.dev.azure.com", "dev.azure.com"), "git-remote")
+            org = re.search(r"[:/]v3/([^/]+)/", remote)  # Azure DevOps: Organisation gehört zur Adresse
+            host = m.group(1)
+            if hosted_platform("https://" + host) == "azure":
+                host = "dev.azure.com" + (f"/{org.group(1)}" if org else "")
+            add("https://" + host, "git-remote")
 
         m = re.match(rf"(?:{NAME}|{LEGACY})-([a-z0-9-]+):", remote)
         if m and load_config(m.group(1)):
@@ -1804,6 +1839,8 @@ def cmd_setup(args):
     admin_given = bool(args.container or args.admin_exec)
     account = (plat not in PLATFORMS or args.account or hosted_platform(url) is not None
                or (old.get("mode") == "konto" and not admin_given))
+    if account and old and not is_account(old) and (old.get("token_name") or old.get("mcp_server")):
+        raise Fail("mode_switch", {"client": old.get("client")}, inst=inst, client=old.get("client") or client)
     if not account and not remote:
         check_transport(url)  # nur im Admin-Modus gehen Tokens über HTTP
     cfg = {**old, "url": url, "platform": plat, "instance": inst, "ssh_host": remote, "web_port": web_port,
@@ -2211,6 +2248,8 @@ def build_parser():
     s.add_argument("--ssh-host")
     s.add_argument("--ssh-port", type=int)
     s.add_argument("--ssh-hostname", help="SSH-Ziel, falls abweichend vom Web-Host (z. B. interne Adresse)")
+    s.add_argument("--ssh-user", help="SSH-Benutzer im Konto-Modus (Standard: git) / SSH user in account mode")
+
     s.add_argument("--ca-cert", help="Zertifikat einer internen Zertifizierungsstelle (PEM) / internal CA certificate")
     s.add_argument("--container")
     s.add_argument("--admin-exec")

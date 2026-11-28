@@ -886,6 +886,21 @@ class AnyGitProduct(AccountSandbox):
         res = self.cli("uebersicht")["result"]["instances"]
         self.assertEqual([len(i["commands"]) for i in res if i["instance"] == "forge-example-net-443"], [3])
 
+    def test_generic_server_keeps_path_and_ssh_user(self):
+        self.user = "me"
+        self.cli("einrichten", "--url", "https://git.example.net", "--plattform", "git", "--ssh-user", "thomas",
+                 "--client", "box")
+        self.assertIn("User thomas", (self.home / ".ssh" / "config").read_text(encoding="utf-8"))
+        cfg = gitlink.load_config("git-example-net-443")
+        self.assertEqual(gitlink.account_remote(cfg, "/srv/git/p"), "ssh://gitlink-git-example-net-443/srv/git/p")
+        self.assertEqual(gitlink.account_remote(cfg, "p.git"), "gitlink-git-example-net-443:p.git")
+
+    def test_switch_from_bot_to_account_requires_revoke_first(self):
+        gitlink.save_config("forge-example-net-443", {"url": "https://forge.example.net", "platform": "forgejo",
+                                                      "client": "box", "token_name": "gitlink-box", "mcp_server": "m"})
+        out = self.cli("einrichten", "--url", "https://forge.example.net", "--konto", "--client", "box")
+        self.assertEqual(out["error"], "mode_switch")
+
     def test_bitbucket_server_uses_port_7999_and_ssh_url(self):
         self.user = "me"
         self.cli("einrichten", "--url", "https://bb.example.net", "--plattform", "bitbucket-server", "--client", "box")
@@ -909,6 +924,9 @@ class AccountSshUser(unittest.TestCase):
         self.assertEqual(self.answer(1, "Hi there, me! You've successfully authenticated", "forgejo"), (True, "me"))
         self.assertEqual(self.answer(255, "git@h: Permission denied (publickey)."), (False, None))
         self.assertEqual(self.answer(1, "remote: Shell access is not supported.", "azure"), (True, None))
+        self.assertEqual(self.answer(255, "remote: Shell access is not supported.\nshell request failed on channel 0", "azure"),
+                         (True, None))
+        self.assertEqual(self.answer(1, "authenticated via ssh key.\nlogged in as tmueter.", "bitbucket"), (True, "tmueter"))
         with self.assertRaises(gitlink.Fail) as e:
             self.answer(255, "ssh: Could not resolve hostname h")
         self.assertEqual(e.exception.code, "ssh_unreachable")
