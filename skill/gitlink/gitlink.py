@@ -2208,8 +2208,22 @@ def cmd_connect(args):
 OS_RELEASE = "/etc/os-release"
 CLAUDE_SH = "curl -fsSL https://claude.ai/install.sh | bash"
 CLAUDE_PS = "irm https://claude.ai/install.ps1 | iex"
+PKG = "<pkg>"  # Platzhalter für den Paketnamen in PMS
 
-# name: (needed_for, Paket je Paketverwaltung). needed_for: always | admin (Admin-Modus, MCP) | install (`installieren`)
+# Paketverwaltung: (Distro-IDs aus /etc/os-release, Schritte, braucht Adminrechte). Programm = erstes Wort der Schritte.
+PMS = {
+    "apt": (("debian", "ubuntu", "linuxmint", "raspbian", "pop"),
+            [["apt-get", "update"], ["apt-get", "install", "-y", PKG]], True),
+    "dnf": (("fedora", "rhel", "centos", "rocky", "almalinux"), [["dnf", "install", "-y", PKG]], True),
+    "pacman": (("arch", "manjaro", "endeavouros"), [["pacman", "-S", "--needed", "--noconfirm", PKG]], True),
+    "zypper": (("suse", "opensuse", "sles"), [["zypper", "--non-interactive", "install", PKG]], True),
+    "brew": ((), [["brew", "install", PKG]], False),
+    "winget": ((), [["winget", "install", "--id", PKG, "-e", "--accept-source-agreements",
+                     "--accept-package-agreements"]], False),
+}
+
+# name: (needed_for, Pakete). needed_for: always | admin (Admin-Modus, MCP) | install (`installieren`).
+# Pakete: je Paketverwaltung, `pm:ID` für eine Distro-Abweichung; ein String verweist auf die Abhängigkeit mit gleichem Paket.
 DEPS = {
     "python": ("always", {"apt": "python3", "dnf": "python3", "pacman": "python", "zypper": "python3",
                           "brew": "python", "winget": "Python.Python.3.13"}),
@@ -2217,17 +2231,15 @@ DEPS = {
                        "winget": "Git.Git"}),
     "ssh": ("always", {"apt": "openssh-client", "dnf": "openssh-clients", "pacman": "openssh",
                        "zypper": "openssh-clients", "brew": "openssh"}),
-    "ssh-keygen": ("always", None),  # gleiches Paket wie ssh
-    "ssh-keyscan": ("always", None),
+    "ssh-keygen": ("always", "ssh"),
+    "ssh-keyscan": ("always", "ssh"),
     "claude": ("admin", {}),
     "docker": ("install", {"apt": "docker.io", "dnf": "moby-engine", "pacman": "docker", "zypper": "docker",
                            "brew": "--cask docker", "winget": "Docker.DockerDesktop"}),
-    "docker compose": ("install", {"apt": "docker-compose", "dnf": "docker-compose", "pacman": "docker-compose",
-                                   "zypper": "docker-compose", "brew": "--cask docker",
+    "docker compose": ("install", {"apt": "docker-compose", "apt:ubuntu": "docker-compose-v2", "dnf": "docker-compose",
+                                   "pacman": "docker-compose", "zypper": "docker-compose", "brew": "--cask docker",
                                    "winget": "Docker.DockerDesktop"}),
 }
-PM_IDS = {"apt": ("debian", "ubuntu", "linuxmint", "raspbian", "pop"), "dnf": ("fedora", "rhel", "centos", "rocky", "almalinux"),
-          "pacman": ("arch", "manjaro", "endeavouros"), "zypper": ("suse", "opensuse", "sles")}
 
 
 def os_release(path=None):
@@ -2238,26 +2250,25 @@ def os_release(path=None):
     return {k: v.strip().strip('"') for k, _, v in (line.partition("=") for line in text.splitlines()) if v}
 
 
-def package_manager(system):
-    """Paketverwaltung dieses Rechners oder None."""
-    if system == "Darwin":
-        return "brew" if shutil.which("brew") else None
-    if system == "Windows":
-        return "winget" if shutil.which("winget") else None
-    rel = os_release()
-    ids = [rel.get("ID", "")] + rel.get("ID_LIKE", "").split()
-    for pm, known in PM_IDS.items():
-        if any(i.startswith(known) for i in ids if i):
-            return pm
-    return next((pm for pm, exe in (("apt", "apt-get"), ("dnf", "dnf"), ("pacman", "pacman"), ("zypper", "zypper"))
-                 if shutil.which(exe)), None)
+def package_manager(system, rel):
+    """Paketverwaltung dieses Rechners oder None. `rel`: Inhalt von /etc/os-release."""
+    if system in ("Darwin", "Windows"):
+        candidates = ["brew" if system == "Darwin" else "winget"]
+    else:
+        ids = [i for i in [rel.get("ID", "")] + rel.get("ID_LIKE", "").split() if i]
+        linux = [pm for pm, (known, _, _) in PMS.items() if known]
+        by_id = next((pm for pm in linux if any(i.startswith(PMS[pm][0]) for i in ids)), None)
+        if by_id:
+            return by_id
+        candidates = linux
+    return next((pm for pm in candidates if shutil.which(PMS[pm][1][0][0])), None)
 
 
-def install_steps(name, system, pm):
+def install_steps(name, system, pm, rel):
     """(Schritte als argv-Listen, braucht Adminrechte) oder (None, False)."""
-    _, pkgs = DEPS[name]
-    if pkgs is None:
-        name, pkgs = "ssh", DEPS["ssh"][1]
+    pkgs = DEPS[name][1]
+    if isinstance(pkgs, str):
+        name, pkgs = pkgs, DEPS[pkgs][1]
     if name == "claude":
         if system == "Windows":
             return [["powershell", "-NoProfile", "-Command", CLAUDE_PS]], False
@@ -2267,29 +2278,31 @@ def install_steps(name, system, pm):
                  "Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0"]], True
     if system == "Darwin" and pm is None and name in ("git", "python"):
         return [["xcode-select", "--install"]], False  # Command Line Tools bringen git und python3 mit
-    pkg = pkgs.get(pm) if pm else None
+    pkg = pm and (pkgs.get(f"{pm}:{rel.get('ID')}") or pkgs.get(pm))
     if not pkg:
         return None, False
-    if name == "docker compose" and pm == "apt" and os_release().get("ID") == "ubuntu":
-        pkg = "docker-compose-v2"
-    if pm == "apt":
-        return [["apt-get", "update"], ["apt-get", "install", "-y", pkg]], True
-    if pm == "dnf":
-        return [["dnf", "install", "-y", pkg]], True
-    if pm == "pacman":
-        return [["pacman", "-S", "--needed", "--noconfirm", pkg]], True
-    if pm == "zypper":
-        return [["zypper", "--non-interactive", "install", pkg]], True
-    if pm == "brew":
-        return [["brew", "install"] + pkg.split()], False
-    return [["winget", "install", "--id", pkg, "-e", "--accept-source-agreements", "--accept-package-agreements"]], False
+    _, template, admin = PMS[pm]
+    return [[x for a in step for x in (pkg.split() if a == PKG else [a])] for step in template], admin
+
+
+def sudo(admin, system, *flags):
+    """`sudo`-Präfix für einen Schritt mit Adminrechten; unter Windows fragt das System selbst."""
+    return ["sudo", *flags] if admin and system != "Windows" else []
 
 
 def show_steps(steps, admin, system):
     if not steps:
         return None
-    pre = "sudo " if admin and system != "Windows" else ""
-    return " && ".join(s[-1] if s[0] in ("sh", "powershell") else pre + shlex.join(s) for s in steps)
+    return " && ".join(s[-1] if s[0] in ("sh", "powershell") else shlex.join(sudo(admin, system) + s) for s in steps)
+
+
+def run_steps(steps, admin, system):
+    """Schritte nacheinander ausführen; gibt den ersten gescheiterten Prozess zurück oder None."""
+    for s in steps:
+        p = run(sudo(admin, system, "-n") + s, check=False, timeout=900)
+        if p.returncode != 0:
+            return p
+    return None
 
 
 def tool_version(argv):
@@ -2331,16 +2344,15 @@ def forget_deps():
         pass
 
 
-def check_deps():
-    system = platform.system()
-    pm = package_manager(system)
-    deps = []
+def check_deps(system, pm, rel):
+    """(Einträge für die Ausgabe, Installationsschritte je Name)."""
+    deps, steps = [], {}
     for name, (needed, _) in DEPS.items():
         found, version = probe(name)
-        steps, admin = (None, False) if found else install_steps(name, system, pm)
+        steps[name], admin = (None, False) if found else install_steps(name, system, pm, rel)
         deps.append({"name": name, "found": found, "version": version, "needed_for": needed,
-                     "install": show_steps(steps, admin, system), "admin": admin, "_steps": steps})
-    return system, pm, deps
+                     "install": show_steps(steps[name], admin, system), "admin": admin})
+    return deps, steps
 
 
 def is_windows_admin():
@@ -2351,41 +2363,41 @@ def is_windows_admin():
         return False
 
 
+def can_elevate(system):
+    """Adminrechte ohne Rückfrage verfügbar? Je Abhängigkeit neu prüfen: ein sudo-Ticket kann während langer Schritte ablaufen."""
+    return is_windows_admin() if system == "Windows" else run(["sudo", "-n", "true"], check=False).returncode == 0
+
+
 def cmd_check(args):
-    system, pm, deps = check_deps()
-    notes = []
-    installed, manual = [], []
-    if args.install:
-        unknown = sorted(set(args.install) - set(DEPS))
-        if unknown:
-            raise Fail("dep_unknown", {"known": list(DEPS)}, names=", ".join(unknown))
-        done = set()
-        for d in deps:
-            if d["name"] not in args.install or d["found"]:
-                continue
-            if not d["_steps"]:
-                manual.append({"name": d["name"], "command": None})
-                continue
-            steps = [s for s in d["_steps"] if tuple(s) not in done]
-            done.update(tuple(s) for s in steps)
-            if not steps:
-                continue
-            can = not d["admin"] or (is_windows_admin() if system == "Windows"
-                                     else run(["sudo", "-n", "true"], check=False).returncode == 0)
-            if not can:
-                manual.append({"name": d["name"], "command": d["install"]})
-                continue
-            for s in steps:
-                p = run((["sudo", "-n"] if d["admin"] and system != "Windows" else []) + s, check=False, timeout=900)
-                if p.returncode != 0:
-                    notes.append(t("w_install_failed", name=d["name"], err=(p.stderr or p.stdout).strip()[-300:]))
-                    break
-            else:
-                installed.append(d["name"])
-        if installed:
-            system, pm, deps = check_deps()  # erneut prüfen
+    wanted = set(args.install or ())
+    unknown = sorted(wanted - set(DEPS))
+    if unknown:
+        raise Fail("dep_unknown", {"known": list(DEPS)}, names=", ".join(unknown))
+    system, rel = platform.system(), os_release()
+    pm = package_manager(system, rel)
+    deps, steps = check_deps(system, pm, rel)
+    notes, installed, manual = [], [], []
+    results = {}  # Schritt -> "manual", gescheiterter Prozess oder None (gelaufen); gemeinsame Schritte nur einmal
+    for d in (d for d in deps if d["name"] in wanted and not d["found"]):
+        own = steps[d["name"]]
+        if not own:
+            manual.append({"name": d["name"], "command": None})
+            continue
+        new = [s for s in own if tuple(s) not in results]
+        if new:
+            res = "manual" if d["admin"] and not can_elevate(system) else run_steps(new, d["admin"], system)
+            results.update((tuple(s), res) for s in new)
+        res = [results[tuple(s)] for s in own]
+        failed = next((r for r in res if r not in (None, "manual")), None)
+        if "manual" in res:
+            manual.append({"name": d["name"], "command": d["install"]})
+        elif failed:
+            notes.append(t("w_install_failed", name=d["name"], err=(failed.stderr or failed.stdout).strip()[-300:]))
+        else:
+            installed.append(d["name"])
+    if installed:
+        deps, _ = check_deps(system, pm, rel)  # erneut prüfen
     for d in deps:
-        del d["_steps"]
         if not d["found"] and d["install"] is None:
             d["hint"] = t({"Darwin": "no_installer_mac", "Windows": "no_installer_win"}.get(system, "no_installer"))
     missing = [d["name"] for d in deps if not d["found"]]

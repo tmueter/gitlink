@@ -515,6 +515,22 @@ class Deps(SandboxHome):
         self.assertEqual(runs, [["apt-get", "update"], ["apt-get", "install", "-y", "git"],
                                 ["apt-get", "install", "-y", "openssh-client"]])
 
+    def test_deps_sharing_a_package_each_get_an_outcome(self):
+        trio = {"ssh", "ssh-keygen", "ssh-keyscan"}
+        self.env("Linux", self.ALL - trio, sudo_ok=False)
+        result, _, _ = self.check(*sorted(trio))
+        self.assertEqual(sorted(m["name"] for m in result["manual"]), sorted(trio))
+        self.env("Linux", self.ALL - trio, sudo_ok=True)
+        result, _, _ = self.check(*sorted(trio))
+        self.assertEqual(sorted(result["installed"]), sorted(trio))
+        self.assertEqual([c[2:] for c in self.ran if c[:2] == ["sudo", "-n"] and c[2] != "true"],
+                         [["apt-get", "update"], ["apt-get", "install", "-y", "openssh-client"]])
+
+    def test_sudo_is_checked_before_each_admin_dependency(self):
+        self.env("Linux", self.ALL - {"git", "ssh"}, sudo_ok=True)
+        self.check("git", "ssh")
+        self.assertEqual(self.ran.count(["sudo", "-n", "true"]), 2)
+
     def test_unknown_name_is_refused(self):
         self.env("Linux", self.ALL)
         with self.assertRaises(gitlink.Fail) as e:
