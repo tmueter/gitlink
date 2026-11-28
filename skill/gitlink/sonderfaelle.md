@@ -56,7 +56,16 @@ Scheitert HTTPS an einem unbekannten Zertifikat (die Instanz wird dann per HTTP 
 | `client_unknown` | Der genannte Client ist unbekannt; zeig `details.clients` und frag erneut. |
 | `auth_proxy` | Siehe [Anmelde-Proxy](#anmelde-proxy). |
 | `port_busy` | Siehe [Installation](#installation). |
-| alle anderen (z. B. `no_docker`, `api_error`, `cmd_error`, `mcp_download`) | Die `message` erklärt die Ursache; gib sie in einem Satz weiter, schlag ein bis zwei einfache Lösungen vor und frag, welche. |
+| `dep_unknown` | Nur Namen aus `details.known` an `pruefen --installieren` übergeben. |
+| `no_docker`, `cmd_error` mit „not found“ | Ein Programm fehlt: `pruefen` aufrufen, dann wie unter [Erster Start](SKILL.md#erster-start-abhängigkeiten). |
+| alle anderen (z. B. `api_error`, `cmd_error`, `mcp_download`) | Die `message` erklärt die Ursache; gib sie in einem Satz weiter, schlag ein bis zwei einfache Lösungen vor und frag, welche. |
+
+## Abhängigkeiten installieren
+
+- **Linux:** Die Paketverwaltung erkennt das Skript über `ID` und `ID_LIKE` in `/etc/os-release` (`apt`, `dnf`, `pacman`, `zypper`), sonst über das vorhandene Programm. Alle Pakete brauchen `sudo`; läuft `sudo -n` nicht ohne Passwort, führt der Betreiber den Befehl selbst aus. Unter Ubuntu kommt Compose aus `docker-compose-v2`, sonst aus `docker-compose`. Unter RHEL und Rocky ist `moby-engine` oft nicht verfügbar [Unsicher]; dann Docker aus dem Repository von Docker installieren.
+- **macOS:** `brew`. Ohne Homebrew installiert `xcode-select --install` Git und Python; Docker Desktop gibt es dann nur von Hand.
+- **Windows:** `winget` für Git, Python und Docker Desktop. Der OpenSSH-Client kommt über `Add-WindowsCapability` und braucht eine PowerShell als Administrator. Nach der Installation ist das Programm oft erst in einem neuen Terminal im `PATH`; meldet `pruefen` es danach noch als fehlend, Claude Code neu starten.
+- **Claude Code** (`claude`) installiert das Skript mit dem offiziellen Installer, ohne Adminrechte.
 
 ## Windows und macOS
 

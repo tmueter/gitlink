@@ -13,6 +13,7 @@ import unittest
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skill" / "gitlink"))
@@ -405,8 +406,130 @@ class Cli(SandboxHome):
         self.assertFalse(p.parse_args(["repo", "--name", "x", "--public"]).private)
         a = p.parse_args(["abhaengigkeit", "--repo", "o/r", "--issue", "5", "--blockiert-durch", "3"])
         self.assertEqual((a.issue, a.blocker, a.remove), (5, 3, False))
+        self.assertEqual(p.parse_args(["check", "--install", "git", "ssh"]).install, ["git", "ssh"])
         a = p.parse_args(["dependency", "--repo", "o/r", "--issue", "5", "--blocked-by", "3", "--remove"])
         self.assertTrue(a.remove)
+
+
+# --------------------------------------------------------------------------- Abhängigkeiten
+
+class Deps(SandboxHome):
+    """`pruefen` mit nachgebautem `shutil.which`, `platform.system` und `/etc/os-release`."""
+
+    ALL = {"git", "ssh", "ssh-keygen", "ssh-keyscan", "claude", "docker", "brew", "winget"}
+
+    def env(self, system, present, os_release="ID=debian\n", sudo_ok=False):
+        rel = self.home / "os-release"
+        rel.write_text(os_release)
+        self.ran = []
+
+        def fake_run(cmd, check=True, input=None, timeout=120, env=None):
+            self.ran.append(cmd)
+            ok = cmd != ["sudo", "-n", "true"] or sudo_ok
+            return gitlink.subprocess.CompletedProcess(cmd, 0 if ok else 1, "", "")
+
+        for target, value in (("shutil.which", lambda n: f"/usr/bin/{n}" if n in present else None),
+                              ("platform.system", lambda: system), ("gitlink.OS_RELEASE", str(rel)),
+                              ("gitlink.tool_version", lambda argv: "1.0"), ("gitlink.run", fake_run)):
+            patcher = mock.patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def check(self, *install):
+        args = gitlink.build_parser().parse_args(["pruefen"] + (["--installieren", *install] if install else []))
+        result, notes = gitlink.cmd_check(args)
+        return result, {d["name"]: d for d in result["dependencies"]}, notes
+
+    def test_nothing_missing_writes_marker(self):
+        self.env("Linux", self.ALL)
+        result, deps, _ = self.check()
+        self.assertEqual(result["missing"], [])
+        self.assertTrue(all(d["found"] and d["install"] is None for d in deps.values()))
+        marker = json.loads((self.home / ".config" / "gitlink" / "deps-ok").read_text())
+        self.assertEqual((marker["os"], marker["missing"]), ("Linux", []))
+
+    def test_linux_package_managers_from_os_release(self):
+        for rel, pm, cmd in (("ID=debian\n", "apt", "sudo apt-get update && sudo apt-get install -y git"),
+                             ('ID="rocky"\nID_LIKE="rhel centos fedora"\n', "dnf", "sudo dnf install -y git"),
+                             ("ID=arch\n", "pacman", "sudo pacman -S --needed --noconfirm git"),
+                             ('ID="opensuse-tumbleweed"\nID_LIKE="opensuse suse"\n', "zypper",
+                              "sudo zypper --non-interactive install git")):
+            with self.subTest(pm=pm):
+                self.env("Linux", self.ALL - {"git"}, rel)
+                result, deps, _ = self.check()
+                self.assertEqual((result["package_manager"], deps["git"]["install"], deps["git"]["admin"]),
+                                 (pm, cmd, True))
+
+    def test_linux_ssh_tools_share_package_and_missing_git_blocks_marker(self):
+        marker = self.home / ".config" / "gitlink" / "deps-ok"
+        gitlink.write_private(marker, "{}")
+        self.env("Linux", self.ALL - {"git", "ssh-keyscan", "docker"}, "ID=ubuntu\nID_LIKE=debian\n")
+        result, deps, _ = self.check()
+        self.assertEqual(result["missing"], ["git", "ssh-keyscan", "docker", "docker compose"])
+        self.assertIn("apt-get install -y openssh-client", deps["ssh-keyscan"]["install"])
+        self.assertIn("docker-compose-v2", deps["docker compose"]["install"])
+        self.assertEqual(deps["docker"]["needed_for"], "install")
+        self.assertIsNone(result["marker"])
+        self.assertFalse(marker.exists())
+
+    def test_only_optional_missing_still_writes_marker(self):
+        self.env("Linux", self.ALL - {"docker", "claude"})
+        result, deps, _ = self.check()
+        self.assertTrue(result["marker"])
+        self.assertEqual(deps["claude"]["install"], "curl -fsSL https://claude.ai/install.sh | bash")
+        self.assertFalse(deps["claude"]["admin"])
+
+    def test_macos_with_and_without_brew(self):
+        self.env("Darwin", self.ALL - {"git", "docker"})
+        _, deps, _ = self.check()
+        self.assertEqual((deps["git"]["install"], deps["docker"]["install"]), ("brew install git", "brew install --cask docker"))
+        self.env("Darwin", self.ALL - {"git", "docker", "brew"})
+        _, deps, _ = self.check()
+        self.assertEqual(deps["git"]["install"], "xcode-select --install")
+        self.assertIsNone(deps["docker"]["install"])
+        self.assertIn("brew.sh", deps["docker"]["hint"])
+
+    def test_windows_winget_and_openssh_capability(self):
+        self.env("Windows", self.ALL - {"git", "ssh", "docker", "claude"})
+        result, deps, _ = self.check()
+        self.assertEqual(result["package_manager"], "winget")
+        self.assertIn("winget install --id Git.Git -e", deps["git"]["install"])
+        self.assertIn("Docker.DockerDesktop", deps["docker"]["install"])
+        self.assertEqual(deps["ssh"]["install"], "Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0")
+        self.assertTrue(deps["ssh"]["admin"])
+        self.assertNotIn("sudo", deps["ssh"]["install"])
+        self.assertEqual(deps["claude"]["install"], "irm https://claude.ai/install.ps1 | iex")
+
+    def test_install_without_sudo_returns_command_to_run_by_hand(self):
+        self.env("Linux", self.ALL - {"git"}, sudo_ok=False)
+        result, _, _ = self.check("git")
+        self.assertEqual(result["installed"], [])
+        self.assertEqual(result["manual"], [{"name": "git", "command": "sudo apt-get update && sudo apt-get install -y git"}])
+        self.assertEqual([c for c in self.ran if c[:2] == ["sudo", "-n"] and c[2] != "true"], [])
+
+    def test_install_with_sudo_runs_shared_steps_once(self):
+        self.env("Linux", self.ALL - {"git", "ssh"}, sudo_ok=True)
+        result, _, _ = self.check("git", "ssh")
+        self.assertEqual(result["installed"], ["git", "ssh"])
+        runs = [c[2:] for c in self.ran if c[:2] == ["sudo", "-n"] and c[2] != "true"]
+        self.assertEqual(runs, [["apt-get", "update"], ["apt-get", "install", "-y", "git"],
+                                ["apt-get", "install", "-y", "openssh-client"]])
+
+    def test_unknown_name_is_refused(self):
+        self.env("Linux", self.ALL)
+        with self.assertRaises(gitlink.Fail) as e:
+            self.check("node")
+        self.assertEqual(e.exception.code, "dep_unknown")
+
+
+class MissingProgramResetsMarker(SandboxHome):
+    def test_not_found_forgets_check(self):
+        marker = self.home / ".config" / "gitlink" / "deps-ok"
+        gitlink.write_private(marker, "{}")
+        with self.assertRaises(gitlink.Fail) as e:
+            gitlink.run(["gitlink-gibt-es-nicht"])
+        self.assertEqual(e.exception.code, "cmd_error")
+        self.assertFalse(marker.exists())
 
 
 # --------------------------------------------------------------------------- Plattform-Erkennung

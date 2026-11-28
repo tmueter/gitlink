@@ -122,6 +122,26 @@ MSG = {
         "de": "API-Fehler {status} bei {method} {path}: {body}",
         "en": "API error {status} on {method} {path}: {body}",
     },
+    "dep_unknown": {
+        "de": "Unbekannte Abhängigkeit: {names}.",
+        "en": "Unknown dependency: {names}.",
+    },
+    "w_install_failed": {
+        "de": "Installation von {name} fehlgeschlagen: {err}",
+        "en": "Installing {name} failed: {err}",
+    },
+    "no_installer": {
+        "de": "Keine bekannte Paketverwaltung gefunden (apt, dnf, pacman, zypper). Lösung: mit der Paketverwaltung des Systems von Hand installieren.",
+        "en": "No known package manager found (apt, dnf, pacman, zypper). Fix: install it by hand with the system's package manager.",
+    },
+    "no_installer_mac": {
+        "de": "Homebrew fehlt. Lösung: Homebrew installieren (https://brew.sh), dann erneut prüfen; Docker Desktop gibt es auch unter https://www.docker.com/products/docker-desktop/.",
+        "en": "Homebrew is missing. Fix: install Homebrew (https://brew.sh), then check again; Docker Desktop is also available at https://www.docker.com/products/docker-desktop/.",
+    },
+    "no_installer_win": {
+        "de": "winget fehlt. Lösung: den „App-Installer“ aus dem Microsoft Store installieren, dann erneut prüfen.",
+        "en": "winget is missing. Fix: install \"App Installer\" from the Microsoft Store, then check again.",
+    },
     "cmd_error": {
         "de": "Befehl fehlgeschlagen ({cmd}): {err}",
         "en": "Command failed ({cmd}): {err}",
@@ -506,6 +526,8 @@ def run(cmd, check=True, input=None, timeout=120, env=None):
                            input=input, timeout=timeout, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         if check:
+            if isinstance(e, FileNotFoundError):
+                forget_deps()  # ein Programm fehlt: beim nächsten Start Abhängigkeiten erneut prüfen
             raise Fail("cmd_error", cmd=shlex.join(cmd[:4]), err=str(e))
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
     if check and p.returncode != 0:
@@ -2181,6 +2203,204 @@ def cmd_connect(args):
             "claude_md": str(md)}, notes
 
 
+# --------------------------------------------------------------------------- Abhängigkeiten
+
+OS_RELEASE = "/etc/os-release"
+CLAUDE_SH = "curl -fsSL https://claude.ai/install.sh | bash"
+CLAUDE_PS = "irm https://claude.ai/install.ps1 | iex"
+
+# name: (needed_for, Paket je Paketverwaltung). needed_for: always | admin (Admin-Modus, MCP) | install (`installieren`)
+DEPS = {
+    "python": ("always", {"apt": "python3", "dnf": "python3", "pacman": "python", "zypper": "python3",
+                          "brew": "python", "winget": "Python.Python.3.13"}),
+    "git": ("always", {"apt": "git", "dnf": "git", "pacman": "git", "zypper": "git", "brew": "git",
+                       "winget": "Git.Git"}),
+    "ssh": ("always", {"apt": "openssh-client", "dnf": "openssh-clients", "pacman": "openssh",
+                       "zypper": "openssh-clients", "brew": "openssh"}),
+    "ssh-keygen": ("always", None),  # gleiches Paket wie ssh
+    "ssh-keyscan": ("always", None),
+    "claude": ("admin", {}),
+    "docker": ("install", {"apt": "docker.io", "dnf": "moby-engine", "pacman": "docker", "zypper": "docker",
+                           "brew": "--cask docker", "winget": "Docker.DockerDesktop"}),
+    "docker compose": ("install", {"apt": "docker-compose", "dnf": "docker-compose", "pacman": "docker-compose",
+                                   "zypper": "docker-compose", "brew": "--cask docker",
+                                   "winget": "Docker.DockerDesktop"}),
+}
+PM_IDS = {"apt": ("debian", "ubuntu", "linuxmint", "raspbian", "pop"), "dnf": ("fedora", "rhel", "centos", "rocky", "almalinux"),
+          "pacman": ("arch", "manjaro", "endeavouros"), "zypper": ("suse", "opensuse", "sles")}
+
+
+def os_release(path=None):
+    try:
+        text = Path(path or OS_RELEASE).read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    return {k: v.strip().strip('"') for k, _, v in (line.partition("=") for line in text.splitlines()) if v}
+
+
+def package_manager(system):
+    """Paketverwaltung dieses Rechners oder None."""
+    if system == "Darwin":
+        return "brew" if shutil.which("brew") else None
+    if system == "Windows":
+        return "winget" if shutil.which("winget") else None
+    rel = os_release()
+    ids = [rel.get("ID", "")] + rel.get("ID_LIKE", "").split()
+    for pm, known in PM_IDS.items():
+        if any(i.startswith(known) for i in ids if i):
+            return pm
+    return next((pm for pm, exe in (("apt", "apt-get"), ("dnf", "dnf"), ("pacman", "pacman"), ("zypper", "zypper"))
+                 if shutil.which(exe)), None)
+
+
+def install_steps(name, system, pm):
+    """(Schritte als argv-Listen, braucht Adminrechte) oder (None, False)."""
+    _, pkgs = DEPS[name]
+    if pkgs is None:
+        name, pkgs = "ssh", DEPS["ssh"][1]
+    if name == "claude":
+        if system == "Windows":
+            return [["powershell", "-NoProfile", "-Command", CLAUDE_PS]], False
+        return [["sh", "-c", CLAUDE_SH]], False
+    if system == "Windows" and name == "ssh":
+        return [["powershell", "-NoProfile", "-Command",
+                 "Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0"]], True
+    if system == "Darwin" and pm is None and name in ("git", "python"):
+        return [["xcode-select", "--install"]], False  # Command Line Tools bringen git und python3 mit
+    pkg = pkgs.get(pm) if pm else None
+    if not pkg:
+        return None, False
+    if name == "docker compose" and pm == "apt" and os_release().get("ID") == "ubuntu":
+        pkg = "docker-compose-v2"
+    if pm == "apt":
+        return [["apt-get", "update"], ["apt-get", "install", "-y", pkg]], True
+    if pm == "dnf":
+        return [["dnf", "install", "-y", pkg]], True
+    if pm == "pacman":
+        return [["pacman", "-S", "--needed", "--noconfirm", pkg]], True
+    if pm == "zypper":
+        return [["zypper", "--non-interactive", "install", pkg]], True
+    if pm == "brew":
+        return [["brew", "install"] + pkg.split()], False
+    return [["winget", "install", "--id", pkg, "-e", "--accept-source-agreements", "--accept-package-agreements"]], False
+
+
+def show_steps(steps, admin, system):
+    if not steps:
+        return None
+    pre = "sudo " if admin and system != "Windows" else ""
+    return " && ".join(s[-1] if s[0] in ("sh", "powershell") else pre + shlex.join(s) for s in steps)
+
+
+def tool_version(argv):
+    """Versionsnummer aus der Ausgabe von `argv` oder None, wenn der Befehl fehlt oder scheitert."""
+    p = run(argv, check=False, timeout=20)
+    m = re.search(r"\d+(?:\.\d+)+", (p.stdout or "") + (p.stderr or ""))
+    return m.group(0) if p.returncode == 0 and m else None
+
+
+def probe(name):
+    """(gefunden, version)"""
+    if name == "python":
+        return sys.version_info >= (3, 8), platform.python_version()
+    if name == "docker compose":
+        if shutil.which("docker"):
+            v = tool_version(["docker", "compose", "version"])
+            if v:
+                return True, v
+        if shutil.which("docker-compose"):
+            return True, tool_version(["docker-compose", "version"])
+        return False, None
+    exe = shutil.which(name)
+    if not exe:
+        return False, None
+    if name in ("ssh-keygen", "ssh-keyscan"):
+        return True, None  # kein Versionsschalter; gehört zum OpenSSH-Client
+    return True, tool_version([exe, "-V" if name == "ssh" else "--version"])
+
+
+def marker_path():
+    return config_root() / "deps-ok"
+
+
+def forget_deps():
+    """Markierung entfernen, damit der nächste Start erneut prüft."""
+    try:
+        marker_path().unlink()
+    except OSError:
+        pass
+
+
+def check_deps():
+    system = platform.system()
+    pm = package_manager(system)
+    deps = []
+    for name, (needed, _) in DEPS.items():
+        found, version = probe(name)
+        steps, admin = (None, False) if found else install_steps(name, system, pm)
+        deps.append({"name": name, "found": found, "version": version, "needed_for": needed,
+                     "install": show_steps(steps, admin, system), "admin": admin, "_steps": steps})
+    return system, pm, deps
+
+
+def is_windows_admin():
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError, ImportError):
+        return False
+
+
+def cmd_check(args):
+    system, pm, deps = check_deps()
+    notes = []
+    installed, manual = [], []
+    if args.install:
+        unknown = sorted(set(args.install) - set(DEPS))
+        if unknown:
+            raise Fail("dep_unknown", {"known": list(DEPS)}, names=", ".join(unknown))
+        done = set()
+        for d in deps:
+            if d["name"] not in args.install or d["found"]:
+                continue
+            if not d["_steps"]:
+                manual.append({"name": d["name"], "command": None})
+                continue
+            steps = [s for s in d["_steps"] if tuple(s) not in done]
+            done.update(tuple(s) for s in steps)
+            if not steps:
+                continue
+            can = not d["admin"] or (is_windows_admin() if system == "Windows"
+                                     else run(["sudo", "-n", "true"], check=False).returncode == 0)
+            if not can:
+                manual.append({"name": d["name"], "command": d["install"]})
+                continue
+            for s in steps:
+                p = run((["sudo", "-n"] if d["admin"] and system != "Windows" else []) + s, check=False, timeout=900)
+                if p.returncode != 0:
+                    notes.append(t("w_install_failed", name=d["name"], err=(p.stderr or p.stdout).strip()[-300:]))
+                    break
+            else:
+                installed.append(d["name"])
+        if installed:
+            system, pm, deps = check_deps()  # erneut prüfen
+    for d in deps:
+        del d["_steps"]
+        if not d["found"] and d["install"] is None:
+            d["hint"] = t({"Darwin": "no_installer_mac", "Windows": "no_installer_win"}.get(system, "no_installer"))
+    missing = [d["name"] for d in deps if not d["found"]]
+    blocking = [d["name"] for d in deps if not d["found"] and d["needed_for"] == "always"]
+    marker = None
+    if not blocking:
+        marker = marker_path()
+        write_private(marker, json.dumps({"date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                          "os": system, "missing": missing}) + "\n")
+    else:
+        forget_deps()
+    return {"os": system, "package_manager": pm, "dependencies": deps, "missing": missing,
+            "installed": installed, "manual": manual, "marker": str(marker) if marker else None}, notes
+
+
 COMMANDS = {
     "forgejo": ["einrichten", "verbinden", "repo", "freigeben", "abhaengigkeit", "archivieren", "loeschen", "widerrufen"],
     "gitea": ["einrichten", "verbinden", "repo", "freigeben", "abhaengigkeit", "archivieren", "loeschen", "widerrufen"],
@@ -2223,6 +2443,11 @@ def build_parser():
 
     u = sub.add_parser("uebersicht", aliases=["overview"], help="eingerichtete Instanzen und mögliche Befehle / set-up instances and possible commands")
     u.set_defaults(fn=cmd_overview)
+
+    c = sub.add_parser("pruefen", aliases=["check"], help="Abhängigkeiten prüfen und installieren / check and install dependencies")
+    c.add_argument("--installieren", "--install", dest="install", nargs="+", metavar="NAME",
+                   help="fehlende Abhängigkeiten installieren / install missing dependencies")
+    c.set_defaults(fn=cmd_check)
 
     d = sub.add_parser("finden", aliases=["discover"], help="laufende Instanzen suchen / find running instances")
     d.add_argument("--dir", default=".")
