@@ -7,8 +7,10 @@ Jeder Unterbefehl gibt genau ein JSON-Objekt auf stdout aus:
 Fortschrittsmeldungen gehen nach stderr. Geheimnisse erscheinen nie in der Ausgabe.
 
 Aufbau: gemeinsamer Kern (Dateien, SSH, MCP-Registrierung, Migration, CLI) und je Plattform ein
-Adapter. Forgejo und Gitea teilen sich `GiteaFamily`. GitLab läuft ohne Token und ohne Bot: nur das Konto
-des Betreibers per SSH (`setup_gitlab`, `cmd_connect`).
+Adapter. Forgejo und Gitea teilen sich `GiteaFamily`. Alle anderen Plattformen (GitLab, GitHub, Bitbucket,
+Azure DevOps, jeder Git-Server per SSH) und Forgejo/Gitea ohne Admin-Zugang laufen im Konto-Modus: ohne Token
+und ohne Bot, nur das Konto des Betreibers per SSH (`setup_account`, `cmd_connect`). Läuft unter Linux, macOS
+und Windows (OpenSSH und Git im PATH).
 
 Spezifikation: docs/spec-gitlink-skill.md
 """
@@ -18,6 +20,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import locale
 import os
 import platform
 import queue
@@ -33,6 +36,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import zipfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -50,6 +54,9 @@ FORGEJO_IMAGE = "codeberg.org/forgejo/forgejo:16"
 HOSTKEY_TYPES = ("ed25519", "ecdsa", "rsa")
 MD_BEGIN, MD_END = f"<!-- {NAME}:begin -->", f"<!-- {NAME}:end -->"
 LEGACY_MD = (f"<!-- {LEGACY}:begin -->", f"<!-- {LEGACY}:end -->")
+
+WINDOWS = os.name == "nt"
+EXE = ".exe" if WINDOWS else ""
 
 LANG = "de"
 SSL_CTX = None  # gesetzt durch use_ca(), wenn eine Instanz eine interne Zertifizierungsstelle nutzt
@@ -88,16 +95,16 @@ MSG = {
         "en": "Forgejo is not reachable at {url} after {sec} seconds.",
     },
     "unsupported_platform": {
-        "de": "Unter {url} antwortet weder Forgejo noch Gitea noch GitLab.",
-        "en": "Neither Forgejo nor Gitea nor GitLab answers at {url}.",
+        "de": "Unter {url} ist keine bekannte Plattform zu erkennen. Lösung: die Plattform mit `--plattform` angeben (forgejo, gitea, gitlab, github, bitbucket, bitbucket-server, azure); für jeden anderen Git-Server per SSH `--plattform git`.",
+        "en": "No known platform can be detected at {url}. Fix: give the platform with `--platform` (forgejo, gitea, gitlab, github, bitbucket, bitbucket-server, azure); for any other Git server over SSH use `--platform git`.",
     },
     "insecure_url": {
         "de": "{url} ist unverschlüsseltes HTTP und nicht Loopback. Tokens gehen so nicht über das Netz; `--ssh-host` (Tunnel) oder HTTPS verwenden.",
         "en": "{url} is plain HTTP and not loopback. Tokens will not be sent that way; use `--ssh-host` (tunnel) or HTTPS.",
     },
     "no_admin_access": {
-        "de": "Kein Admin-Zugang zur Instanz gefunden: kein passender {platform}-Container. Mit `--container` oder `--admin-exec` angeben.",
-        "en": "No admin access to the instance found: no matching {platform} container. Specify `--container` or `--admin-exec`.",
+        "de": "Kein Admin-Zugang zur Instanz gefunden: kein passender {platform}-Container. Lösung: mit `--container` oder `--admin-exec` angeben, oder mit `--konto` nur dein eigenes Konto per SSH verbinden (ohne Bot und MCP-Server).",
+        "en": "No admin access to the instance found: no matching {platform} container. Fix: specify `--container` or `--admin-exec`, or use `--account` to connect only your own account over SSH (no bot, no MCP server).",
     },
     "auth_proxy": {
         "de": "{url} leitet auf {host} um: Vor der Instanz steht ein Anmelde-Proxy (z. B. Microsoft Entra Application Proxy). Programme kommen ohne Anmeldung im Browser nicht durch, auch nicht mit Token. Nötig ist ein Zugang ohne Proxy (VPN, Sprungrechner per `--ssh-host`) oder eine Ausnahme für `/api/v4` am Proxy.",
@@ -228,28 +235,44 @@ MSG = {
         "en": "Update other directories whose `origin` uses `{old}:…` by hand: `git remote set-url origin {new}:<owner>/<repo>.git`.",
     },
     "ssh_key_required": {
-        "de": "Trage den öffentlichen Schlüssel dieses Clients in deinem GitLab-Konto ein: {url} (Titel `{title}`). Danach `einrichten` erneut ausführen.",
-        "en": "Add this client's public key to your GitLab account: {url} (title `{title}`). Then run `setup` again.",
+        "de": "Trage den öffentlichen Schlüssel dieses Clients in deinem {label}-Konto ein: {url} (Titel `{title}`). Danach `einrichten` erneut ausführen.",
+        "en": "Add this client's public key to your {label} account: {url} (title `{title}`). Then run `setup` again.",
+    },
+    "mode_switch": {
+        "de": "Die Instanz {inst} ist mit Bot-Konto und Token eingerichtet. Lösung: zuerst `widerrufen --client {client} --lokal` (entzieht dem Bot den Zugriff), dann `einrichten --konto`.",
+        "en": "The instance {inst} is set up with a bot account and token. Fix: first run `revoke --client {client} --local` (removes the bot's access), then `setup --account`.",
     },
     "ssh_unreachable": {
         "de": "SSH auf {host}:{port} ist nicht erreichbar ({err}). Ist der Name intern auflösbar? Sonst die interne Adresse mit `--ssh-hostname` angeben.",
         "en": "SSH on {host}:{port} is not reachable ({err}). Does the name resolve internally? Otherwise give the internal address with `--ssh-hostname`.",
     },
-    "gitlab_unsupported": {
-        "de": "Bei GitLab verbindet der Skill nur dein Konto per SSH mit Repos, die du selbst angelegt hast (`verbinden`). Repos anlegen, freigeben, archivieren, löschen und Abhängigkeiten gibt es dort nicht.",
-        "en": "For GitLab the skill only connects your account via SSH to repositories you created yourself (`connect`). Creating, granting, archiving, deleting and dependencies are not available there.",
+    "account_unsupported": {
+        "de": "Bei {label} verbindet der Skill nur dein Konto per SSH mit bestehenden Repos (`verbinden`). Repos anlegen, freigeben, archivieren, löschen und Abhängigkeiten gibt es dort nicht.",
+        "en": "For {label} the skill only connects your account via SSH to existing repositories (`connect`). Creating, granting, archiving, deleting and dependencies are not available there.",
+    },
+    "ssh_key_required_generic": {
+        "de": "Hinterlege den öffentlichen Schlüssel dieses Clients bei deinem Konto auf {host} (Weboberfläche oder `authorized_keys`, Titel `{title}`). Danach `einrichten` erneut ausführen.",
+        "en": "Add this client's public key to your account on {host} (web interface or `authorized_keys`, title `{title}`). Then run `setup` again.",
+    },
+    "w_account_revoke_generic": {
+        "de": "Entferne den Schlüssel `{title}` auch auf {host}.",
+        "en": "Also remove the key `{title}` on {host}.",
+    },
+    "w_hostkey_tofu_generic": {
+        "de": "Host-Keys von {host}:{port} direkt über das Netz abgefragt und beim ersten Kontakt vertraut (TOFU). Vergleiche die Fingerprints mit denen, die der Betreiber des Servers nennt.",
+        "en": "Host keys of {host}:{port} fetched directly over the network and trusted on first use (TOFU). Compare the fingerprints with those published by the server's operator.",
     },
     "repo_no_access": {
         "de": "Kein Zugriff auf {remote}: Gibt es das Repository, und hat dein Konto Zugriff? ({err})",
         "en": "No access to {remote}: does the repository exist and does your account have access? ({err})",
     },
-    "w_gitlab_revoke": {
-        "de": "Entferne den Schlüssel `{title}` auch in GitLab: {url}",
-        "en": "Also remove the key `{title}` in GitLab: {url}",
+    "w_account_revoke": {
+        "de": "Entferne den Schlüssel `{title}` auch in {label}: {url}",
+        "en": "Also remove the key `{title}` in {label}: {url}",
     },
-    "gitlab_md": {
-        "de": "Dieses Verzeichnis ist mit dem GitLab-Repository `{repo}` auf `{inst}` verbunden (Konto @{account}, SSH-Alias `{alias}`). Claude leistet hier nur Hilfestellung: `git commit` und `git push` nur auf ausdrückliche Anforderung des Betreibers; keine Änderungen auf GitLab selbst (Issues, Merge Requests, Einstellungen).",
-        "en": "This directory is connected to the GitLab repository `{repo}` on `{inst}` (account @{account}, SSH alias `{alias}`). Claude only assists here: `git commit` and `git push` only when the operator explicitly asks; no changes on GitLab itself (issues, merge requests, settings).",
+    "account_md": {
+        "de": "Dieses Verzeichnis ist mit dem {label}-Repository `{repo}` auf `{inst}` verbunden (Konto @{account}, SSH-Alias `{alias}`). Claude leistet hier nur Hilfestellung: `git commit` und `git push` nur auf ausdrückliche Anforderung des Betreibers; keine Änderungen auf {label} selbst (Issues, Pull- bzw. Merge-Requests, Einstellungen).",
+        "en": "This directory is connected to the {label} repository `{repo}` on `{inst}` (account @{account}, SSH alias `{alias}`). Claude only assists here: `git commit` and `git push` only when the operator explicitly asks; no changes on {label} itself (issues, pull or merge requests, settings).",
     },
     "connect_md": {
         "de": "Dieses Verzeichnis ist mit dem {platform}-Repository `{repo}` auf `{inst}` verbunden (SSH-Alias `{alias}`, MCP-Server `{server}`).",
@@ -259,7 +282,7 @@ MSG = {
         "de": "Prüft die Einrichtung dieser Instanz und bringt sie auf den aktuellen Stand (Schlüssel, Host-Key, Token, MCP-Server); ändert nichts, was schon stimmt.",
         "en": "Checks this instance's set-up and brings it up to date (key, host key, token, MCP server); leaves everything that is already correct.",
     },
-    "c_einrichten_gitlab": {
+    "c_einrichten_konto": {
         "de": "Prüft den SSH-Zugang deines Kontos (Schlüssel, Host-Key, Alias); ändert nichts, was schon stimmt.",
         "en": "Checks your account's SSH access (key, host key, alias); leaves everything that is already correct.",
     },
@@ -267,9 +290,9 @@ MSG = {
         "de": "Verbindet ein lokales Verzeichnis mit einem bestehenden Repo (setzt `origin`, schreibt den Hinweis in die CLAUDE.md).",
         "en": "Connects a local directory to an existing repository (sets `origin`, writes the note into CLAUDE.md).",
     },
-    "c_verbinden_gitlab": {
-        "de": "Verbindet ein lokales Verzeichnis mit einem Repo, das du selbst in GitLab angelegt hast. Danach hilft Claude nur; Commit und Push nur auf deine Anforderung.",
-        "en": "Connects a local directory to a repository you created yourself in GitLab. Afterwards Claude only assists; commit and push only when you ask.",
+    "c_verbinden_konto": {
+        "de": "Verbindet ein lokales Verzeichnis mit einem bestehenden Repo deines Kontos. Danach hilft Claude nur; Commit und Push nur auf deine Anforderung.",
+        "en": "Connects a local directory to an existing repository of your account. Afterwards Claude only assists; commit and push only when you ask.",
     },
     "c_repo": {
         "de": "Legt ein neues Repo an, trägt den Bot mit Schreibrecht ein, legt einen Meilenstein an und verbindet ein lokales Verzeichnis.",
@@ -295,13 +318,13 @@ MSG = {
         "de": "Entzieht einem Claude-Client den Zugriff (Token und SSH-Schlüssel); andere Clients bleiben unberührt.",
         "en": "Revokes a Claude client's access (token and SSH key); other clients are unaffected.",
     },
-    "c_widerrufen_gitlab": {
-        "de": "Entfernt den SSH-Zugang dieses Rechners lokal; den Schlüssel löschst du danach selbst in GitLab.",
-        "en": "Removes this machine's SSH access locally; you then delete the key in GitLab yourself.",
+    "c_widerrufen_konto": {
+        "de": "Entfernt den SSH-Zugang dieses Rechners lokal; den Schlüssel löschst du danach selbst auf der Plattform.",
+        "en": "Removes this machine's SSH access locally; you then delete the key on the platform yourself.",
     },
     "c_neu": {
-        "de": "Eine weitere Instanz einrichten (Forgejo, Gitea oder GitLab) oder Forgejo neu installieren.",
-        "en": "Set up another instance (Forgejo, Gitea or GitLab) or install Forgejo from scratch.",
+        "de": "Eine weitere Instanz oder ein Konto einrichten (Forgejo, Gitea, GitLab, GitHub, Bitbucket, Azure DevOps oder ein anderer Git-Server per SSH) oder Forgejo neu installieren.",
+        "en": "Set up another instance or account (Forgejo, Gitea, GitLab, GitHub, Bitbucket, Azure DevOps or any other Git server over SSH) or install Forgejo from scratch.",
     },
     "log_starting": {"de": "starte Forgejo in {dir}", "en": "starting Forgejo in {dir}"},
     "board_hint": {
@@ -334,11 +357,20 @@ def log(text):
 # --------------------------------------------------------------------------- Dateien
 
 def home():
+    # Windows: OpenSSH liest %USERPROFILE%\.ssh, auch wenn HOME (z. B. aus Git Bash) woanders hinzeigt.
+    if WINDOWS:
+        return Path(os.environ.get("USERPROFILE") or Path.home())
     return Path(os.environ.get("HOME") or Path.home())
+
 
 
 def config_root(name=NAME):
     return home() / ".config" / name
+
+
+def claude_cli():
+    """Claude Code CLI; unter Windows oft `claude.cmd`, das nur über den vollen Pfad startet."""
+    return shutil.which("claude") or "claude"
 
 
 def private_dir(path):
@@ -350,7 +382,7 @@ def private_dir(path):
 def write_private(path, content, mode=0o600):
     private_dir(path.parent)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
         f.write(content)
     path.chmod(mode)
 
@@ -384,7 +416,7 @@ def ssh_block(inst, hostname, port, keyfile, name=NAME, user="git"):
         f"    HostName {hostname}\n"
         f"    Port {port}\n"
         f"    User {user}\n"
-        f"    IdentityFile {keyfile}\n"
+        f"    IdentityFile \"{Path(keyfile).as_posix()}\"\n"
         f"    IdentitiesOnly yes\n"
         f"    HostKeyAlias {alias(inst, name)}\n"
         f"    StrictHostKeyChecking yes\n"
@@ -395,7 +427,7 @@ def ssh_block(inst, hostname, port, keyfile, name=NAME, user="git"):
 
 def update_ssh_config(inst, hostname, port, keyfile, remove=False, name=NAME, user="git"):
     cfg = private_dir(home() / ".ssh") / "config"
-    text = cfg.read_text() if cfg.exists() else ""
+    text = cfg.read_text(encoding="utf-8") if cfg.exists() else ""
     begin, end, body = ssh_block(inst, hostname, port, keyfile, name, user)
     # Vorn einfügen: In ssh_config gewinnt der erste Wert, ein späteres `Host *` überschreibt so nichts.
     write_private(cfg, replace_block(text, begin, end, "" if remove else body + "\n", prepend=True))
@@ -405,7 +437,7 @@ def update_known_hosts(inst, keys, remove=False, name=NAME):
     kh = private_dir(home() / ".ssh") / "known_hosts"
     prefix = alias(inst, name) + " "
     mode = kh.stat().st_mode & 0o777 if kh.exists() else 0o644
-    lines = [line for line in (kh.read_text().splitlines() if kh.exists() else []) if not line.startswith(prefix)]
+    lines = [line for line in (kh.read_text(encoding="utf-8").splitlines() if kh.exists() else []) if not line.startswith(prefix)]
     if not remove:
         lines += [prefix + k for k in keys]
     write_private(kh, "\n".join(lines) + ("\n" if lines else ""), mode=mode)
@@ -417,7 +449,7 @@ def inst_dir(inst):
 
 def load_config(inst):
     p = inst_dir(inst) / "config.json"
-    return json.loads(p.read_text()) if p.exists() else None
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
 
 
 def save_config(inst, cfg):
@@ -429,7 +461,7 @@ def all_configs():
     if config_root().is_dir():
         for p in sorted(config_root().glob("*/config.json")):
             try:
-                out[p.parent.name] = json.loads(p.read_text())
+                out[p.parent.name] = json.loads(p.read_text(encoding="utf-8"))
             except ValueError:
                 pass
     return out
@@ -460,9 +492,9 @@ def slug(text):
 
 def write_md_note(workdir, note):
     md = workdir / "CLAUDE.md"
-    text = md.read_text() if md.exists() else ""
+    text = md.read_text(encoding="utf-8") if md.exists() else ""
     text = replace_block(text, *LEGACY_MD, "")
-    md.write_text(replace_block(text, MD_BEGIN, MD_END, f"{MD_BEGIN}\n{note}\n{MD_END}\n"))
+    md.write_text(replace_block(text, MD_BEGIN, MD_END, f"{MD_BEGIN}\n{note}\n{MD_END}\n"), encoding="utf-8")
     return md
 
 
@@ -470,7 +502,8 @@ def write_md_note(workdir, note):
 
 def run(cmd, check=True, input=None, timeout=120, env=None):
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, input=input, timeout=timeout, env=env)
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           input=input, timeout=timeout, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         if check:
             raise Fail("cmd_error", cmd=shlex.join(cmd[:4]), err=str(e))
@@ -497,7 +530,8 @@ class Host:
 
     def docker(self):
         if self._docker is None:
-            for prefix in (["docker"], ["sudo", "-n", "docker"]):
+            sudo = [] if WINDOWS and not self.ssh_host else [["sudo", "-n", "docker"]]
+            for prefix in [["docker"], *sudo]:
                 if self.run(prefix + ["ps", "-q"], check=False).returncode == 0:
                     self._docker = prefix
                     break
@@ -679,8 +713,11 @@ def get_json(url, timeout=5):
 
 
 def detect_platform(url):
-    """Liefert ("forgejo"|"gitea"|"gitlab", version) oder (None, None)."""
+    """Liefert (plattform, version) oder (None, None); öffentliche Dienste am Hostnamen, sonst per HTTP."""
     url = url.rstrip("/")
+    hosted = hosted_platform(url)
+    if hosted:
+        return hosted, None
     status, data = get_json(url + "/api/forgejo/v1/version")
     if status == 200 and isinstance(data, dict) and data.get("version"):
         return "forgejo", data["version"]
@@ -692,6 +729,12 @@ def detect_platform(url):
         return "gitlab", None
     if status == 200 and isinstance(data, dict) and "revision" in data:
         return "gitlab", data.get("version")
+    status, data = get_json(url + "/api/v3/meta")
+    if status == 200 and isinstance(data, dict) and "installed_version" in data:
+        return "github", data["installed_version"]
+    status, data = get_json(url + "/rest/api/1.0/application-properties")
+    if status == 200 and isinstance(data, dict) and "Bitbucket" in str(data.get("displayName")):
+        return "bitbucket-server", data.get("version")
     return None, None
 
 
@@ -718,21 +761,53 @@ def port_free(port):
             return False
 
 
+def port_open(port, timeout=1.0):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 class Tunnel:
-    def __init__(self, ssh_host, remote_port, local_port=None):
+    """SSH-Portweiterleitung als Kindprozess; ohne ControlMaster, den OpenSSH unter Windows nicht kennt."""
+
+    def __init__(self, ssh_host, remote_port, local_port=None, timeout=30):
         self.ssh_host = ssh_host
         self.remote_port = remote_port
         self.local_port = local_port or free_port()
-        self.sock = Path(tempfile.mkdtemp(prefix=f"{NAME}-")) / "tunnel.sock"
+        self.timeout = timeout
+        self.proc = None
 
     def __enter__(self):
-        run(["ssh", "-f", "-N", "-M", "-S", str(self.sock), "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-             "-L", f"127.0.0.1:{self.local_port}:localhost:{self.remote_port}", self.ssh_host])
+        argv = ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+                "-L", f"127.0.0.1:{self.local_port}:localhost:{self.remote_port}", self.ssh_host]
+        self.err = err = tempfile.TemporaryFile()
+        try:
+            self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err)
+        except OSError as e:
+            err.close()
+            raise Fail("cmd_error", cmd=shlex.join(argv[:4]), err=str(e))
+        deadline = time.time() + self.timeout
+        while not port_open(self.local_port, 0.5):
+            if self.proc.poll() is not None or time.time() > deadline:
+                err.seek(0)
+                msg = err.read().decode("utf-8", "replace").strip()[-400:] or f"> {self.timeout} s"
+                self.__exit__()
+                raise Fail("cmd_error", cmd=shlex.join(argv[:4]), err=msg)
+            time.sleep(0.2)
         return f"http://127.0.0.1:{self.local_port}"
 
     def __exit__(self, *exc):
-        run(["ssh", "-S", str(self.sock), "-O", "exit", self.ssh_host], check=False)
-        shutil.rmtree(self.sock.parent, ignore_errors=True)
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        if getattr(self, "err", None):
+            self.err.close()
+            self.err = None
 
 
 def ssh_resolved(ssh_host):
@@ -768,9 +843,15 @@ def parse_ini(text):
 
 # --------------------------------------------------------------------------- MCP-Server
 
+def release_os(lower=True):
+    """(Betriebssystem, Archiv-Endung) in der Schreibweise von GoReleaser."""
+    name = platform.system()
+    return (name.lower() if lower else name), ("zip" if WINDOWS else "tar.gz")
+
+
 def release_binary(server, releases_url, archive_name, sums_name):
     """Lädt ein Release-Binary, prüft SHA-256 gegen die Prüfsummendatei und legt es nach ~/.local/bin."""
-    target = home() / ".local" / "bin" / server
+    target = home() / ".local" / "bin" / (server + EXE)
     for cand in (shutil.which(server), target):
         if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
             return str(cand), None
@@ -788,13 +869,19 @@ def release_binary(server, releases_url, archive_name, sums_name):
             blob = r.read()
         if hashlib.sha256(blob).hexdigest() != checksums.get(archive):
             raise RuntimeError("SHA-256 stimmt nicht")
-        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
-            member = next(m for m in tar.getmembers() if Path(m.name).name == server and m.isfile())
-            data = tar.extractfile(member).read()
+        if archive.endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+                member = next(n for n in zf.namelist() if Path(n).name == server + EXE)
+                data = zf.read(member)
+        else:
+            with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
+                member = next(m for m in tar.getmembers() if Path(m.name).name == server and m.isfile())
+                data = tar.extractfile(member).read()
     except Exception as e:  # noqa: BLE001 – jeder Fehler wird als mcp_download gemeldet
         raise Fail("mcp_download", server=server, err=str(e))
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".tmp")
+    tmp = target.with_name(target.name + ".tmp")
+
     tmp.write_bytes(data)
     tmp.chmod(0o755)
     tmp.replace(target)
@@ -805,8 +892,65 @@ STARTER = """#!/bin/sh
 # Erzeugt von {name}. Startet den MCP-Server für die Instanz {inst}; der Token wird aus der Datei gelesen.
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
-{tunnel}{body}
+{prelude}exec {argv}
 """
+
+# Windows: kein /bin/sh und kein ControlMaster. Der Starter ist ein Python-Skript; einen nötigen Tunnel
+# startet er als Kindprozess und beendet ihn mit dem MCP-Server.
+STARTER_PY = '''# Erzeugt von {name}. Startet den MCP-Server für die Instanz {inst}; der Token wird aus der Datei gelesen.
+import os
+import socket
+import subprocess
+import sys
+import time
+
+DIR = os.path.dirname(os.path.abspath(__file__))
+ARGV = {argv!r}
+LOCAL = "127.0.0.1:%d" % {lport!r} if {lport!r} else None
+ENV = {env!r}
+TOKEN_ENV = {token_env!r}
+TOKEN_FILE_ENV = {token_file_env!r}
+TUNNEL = {tunnel!r}
+
+
+def port_open(port):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+env = dict(os.environ, **ENV)
+token = os.path.join(DIR, "token")
+if TOKEN_ENV:
+    with open(token, encoding="utf-8") as f:
+        env[TOKEN_ENV] = f.read().strip()
+if TOKEN_FILE_ENV:
+    env[TOKEN_FILE_ENV] = token
+tunnel = None
+if TUNNEL:
+    # Jeder Start bekommt einen eigenen freien Port; so beendet keine Sitzung den Tunnel einer anderen.
+    host, _, rport = TUNNEL
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        lport = s.getsockname()[1]
+    ARGV = [a.replace(LOCAL, "127.0.0.1:%d" % lport) for a in ARGV]
+    tunnel = subprocess.Popen(["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+                               "-L", "127.0.0.1:%d:localhost:%d" % (lport, rport), host],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    deadline = time.time() + 30
+    while not port_open(lport):
+        if tunnel.poll() is not None or time.time() > deadline:
+            tunnel.kill()
+            sys.exit("{name}: SSH-Tunnel zu %s kam nicht zustande / SSH tunnel to %s failed" % (host, host))
+        time.sleep(0.2)
+try:
+    sys.exit(subprocess.call(ARGV, env=env))
+finally:
+    if tunnel and tunnel.poll() is None:
+        tunnel.terminate()
+'''
 
 TUNNEL = """SOCK="$DIR/tunnel.sock"
 if ! ssh -S "$SOCK" -O check {host} 2>/dev/null; then
@@ -815,33 +959,54 @@ fi
 """
 
 
-def write_starter(inst, cfg, body):
-    tunnel = ""
-    if cfg.get("ssh_host"):
-        tunnel = TUNNEL.format(host=shlex.quote(cfg["ssh_host"]), lport=cfg["mcp_port"], rport=cfg["web_port"])
-    if cfg.get("ca_cert"):
-        ca = shlex.quote(cfg["ca_cert"])  # Node (GitLab-MCP) ergänzt, Go (forgejo-/gitea-mcp) ersetzt den Speicher
-        tunnel += f"export NODE_EXTRA_CA_CERTS={ca} SSL_CERT_FILE={ca}\n"
-    path = inst_dir(inst) / "start-mcp"
-    content = STARTER.format(name=NAME, inst=inst, tunnel=tunnel, body=body)
-    changed = not path.exists() or path.read_text() != content
+def starter_path(inst):
+    return inst_dir(inst) / ("start-mcp.py" if WINDOWS else "start-mcp")
+
+
+def starter_command(starter):
+    """Aufruf des Starters, wie Claude Code ihn ausführt: unter Windows über den Python-Interpreter."""
+    return [sys.executable, str(starter)] if WINDOWS else [str(starter)]
+
+
+def write_starter(inst, cfg, spec):
+    """Schreibt den Starter für `spec` = {"argv", "token_env"?, "token_file_env"?}; liefert (pfad, geändert)."""
+    # Node ergänzt seinen Zertifikatsspeicher, Go (forgejo-/gitea-mcp) ersetzt ihn unter Linux und macOS.
+    env = {"NODE_EXTRA_CA_CERTS": cfg["ca_cert"], "SSL_CERT_FILE": cfg["ca_cert"]} if cfg.get("ca_cert") else {}
+    path = starter_path(inst)
+    if WINDOWS:
+        tunnel = (cfg["ssh_host"], cfg["mcp_port"], cfg["web_port"]) if cfg.get("ssh_host") else None
+        content = STARTER_PY.format(name=NAME, inst=inst, argv=list(spec["argv"]), env=env, tunnel=tunnel,
+                                    lport=cfg.get("mcp_port") if tunnel else None,
+                                    token_env=spec.get("token_env"), token_file_env=spec.get("token_file_env"))
+    else:
+        prelude = ""
+        if cfg.get("ssh_host"):
+            prelude = TUNNEL.format(host=shlex.quote(cfg["ssh_host"]), lport=cfg["mcp_port"], rport=cfg["web_port"])
+        if env:
+            prelude += "export " + " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items()) + "\n"
+        if spec.get("token_env"):
+            prelude += f'{spec["token_env"]}="$(cat "$DIR/token")"\nexport {spec["token_env"]}\n'
+        if spec.get("token_file_env"):
+            prelude += f'export {spec["token_file_env"]}="$DIR/token"\n'
+        content = STARTER.format(name=NAME, inst=inst, prelude=prelude, argv=shlex.join(map(str, spec["argv"])))
+    changed = not path.exists() or path.read_text(encoding="utf-8") != content
     if changed:
         write_private(path, content, mode=0o700)
     return path, changed
 
 
-def mcp_registered(server, starter):
-    """True, wenn `server` im Benutzer-Scope genau mit `starter` ohne Argumente registriert ist."""
-    out = run(["claude", "mcp", "get", server], check=False)
+def mcp_registered(server, command):
+    """True, wenn `server` im Benutzer-Scope genau mit `command` (Liste) registriert ist."""
+    out = run([claude_cli(), "mcp", "get", server], check=False)
     if out.returncode != 0:
         return False
     fields = dict(line.strip().split(":", 1) for line in out.stdout.splitlines() if ":" in line)
     return (fields.get("Scope", "").strip().startswith("User config")
-            and fields.get("Command", "").strip() == str(starter)
-            and not fields.get("Args", "").strip())
+            and fields.get("Command", "").strip() == command[0]
+            and fields.get("Args", "").strip() == " ".join(command[1:]))
 
 
-def mcp_check(starter, bot, timeout=30):
+def mcp_check(command, bot, timeout=30):
     """Startet den MCP-Server wie Claude Code (stdio) und prüft Handshake, Tools und das angemeldete Konto.
 
     Liefert {"ok", "server", "tools", "login"} und bei einem Fehler `step` und `error`. stderr des Servers
@@ -849,8 +1014,8 @@ def mcp_check(starter, bot, timeout=30):
     """
     res = {"ok": False, "server": None, "tools": 0, "login": None}
     try:
-        p = subprocess.Popen([str(starter)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, text=True)
+        p = subprocess.Popen(list(map(str, command)), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
     except OSError as e:
         return {**res, "step": "start", "error": str(e)}
     lines = queue.Queue()
@@ -926,12 +1091,13 @@ def mcp_check(starter, bot, timeout=30):
                 pass
 
 
-def register_mcp(server, starter):
+def register_mcp(server, command):
     """Registriert den MCP-Server nur, wenn er fehlt oder abweicht; liefert (name, geändert)."""
-    if mcp_registered(server, starter):
+    command = list(map(str, command))
+    if mcp_registered(server, command):
         return server, False
-    run(["claude", "mcp", "remove", server, "-s", "user"], check=False)
-    run(["claude", "mcp", "add", "-s", "user", server, "--", str(starter)])
+    run([claude_cli(), "mcp", "remove", server, "-s", "user"], check=False)
+    run([claude_cli(), "mcp", "add", "-s", "user", server, "--", *command])
     return server, True
 
 
@@ -1194,13 +1360,12 @@ class Forgejo(GiteaFamily):
 
     def mcp_setup(self, inst):
         arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower())
-        osname = platform.system().lower()
+        osname, ext = release_os()
         binary, note = release_binary(
             "forgejo-mcp", "https://git.b4mad.industries/api/v1/repos/agentic-forges/forgejo-mcp/releases/latest",
-            lambda v: f"forgejo-mcp_{v}_{osname}_{arch}.tar.gz", lambda v: f"forgejo-mcp_{v}_checksums.txt")
-        body = ('FORGEJO_ACCESS_TOKEN="$(cat "$DIR/token")"\nexport FORGEJO_ACCESS_TOKEN\n'
-                f"exec {shlex.quote(binary)} --transport stdio --url {shlex.quote(self.cfg['mcp_url'])}")
-        return body, [note] if note else []
+            lambda v: f"forgejo-mcp_{v}_{osname}_{arch}.{ext}", lambda v: f"forgejo-mcp_{v}_checksums.txt")
+        spec = {"argv": [binary, "--transport", "stdio", "--url", self.cfg["mcp_url"]], "token_env": "FORGEJO_ACCESS_TOKEN"}
+        return spec, [note] if note else []
 
 
 class Gitea(GiteaFamily):
@@ -1215,30 +1380,120 @@ class Gitea(GiteaFamily):
 
     def mcp_setup(self, inst):
         arch = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower())
-        osname = platform.system()
+        osname, ext = release_os(lower=False)
         binary, note = release_binary(
             "gitea-mcp", "https://gitea.com/api/v1/repos/gitea/gitea-mcp/releases/latest",
-            lambda v: f"gitea-mcp_{osname}_{arch}.tar.gz", lambda v: f"gitea-mcp_{v}_checksums.txt")
-        body = ('export GITEA_ACCESS_TOKEN_FILE="$DIR/token"\n'
-                f"exec {shlex.quote(binary)} -t stdio -H {shlex.quote(self.cfg['mcp_url'])}")
-        return body, [note] if note else []
+            lambda v: f"gitea-mcp_{osname}_{arch}.{ext}", lambda v: f"gitea-mcp_{v}_checksums.txt")
+        spec = {"argv": [binary, "-t", "stdio", "-H", self.cfg["mcp_url"]], "token_file_env": "GITEA_ACCESS_TOKEN_FILE"}
+        return spec, [note] if note else []
 
 
-# --------------------------------------------------------------------------- GitLab: nur Konto per SSH
+# --------------------------------------------------------------------------- Konto-Modus: jede Plattform per SSH
 
-GITLAB_KEYS_PATH = "/-/user_settings/ssh_keys"
+# Plattformen, die schon laufen und bei denen nur das Konto des Betreibers per SSH-Schlüssel angemeldet wird.
+# keys: Seite zum Eintragen des Schlüssels; greeting: Antwort von `ssh -T` mit dem Kontonamen;
+# fingerprints: Quelle zum Vergleich der Host-Keys; remote: Form der Remote-URL.
+ACCOUNT_PRODUCTS = {
+    "gitlab": {"label": "GitLab", "keys": "{url}/-/user_settings/ssh_keys", "greeting": r"Welcome to GitLab, @([\w.-]+)!",
+               "fingerprints": "{url}/help/instance_configuration#ssh-host-keys-fingerprints"},
+    "github": {"label": "GitHub", "keys": "{url}/settings/keys", "greeting": r"Hi ([\w.-]+)! You've successfully authenticated",
+               "fingerprints": "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints"},
+    "bitbucket": {"label": "Bitbucket", "keys": "https://bitbucket.org/account/settings/ssh-keys/",
+                  "greeting": r"logged in as ([\w-]+(?:\.[\w-]+)*)", "fingerprints": "https://bitbucket.org/site/ssh"},
+    "bitbucket-server": {"label": "Bitbucket Data Center", "keys": "{url}/plugins/servlet/ssh/account/keys",
+                         "ssh_port": 7999, "remote": "ssh"},
+    # Azure DevOps nimmt nur RSA-Schlüssel an.
+    "azure": {"label": "Azure DevOps", "keys": "{url}/_usersSettings/keys", "key_type": "rsa", "remote": "v3",
+              "fingerprints": "https://learn.microsoft.com/azure/devops/repos/git/use-ssh-keys-to-authenticate"},
+    "forgejo": {"label": "Forgejo", "keys": "{url}/user/settings/keys", "greeting": r"Hi there, ([\w.-]+)!"},
+    "gitea": {"label": "Gitea", "keys": "{url}/user/settings/keys", "greeting": r"Hi there, ([\w.-]+)!"},
+    "git": {"label": "Git", "keys": None},
+}
+HOSTED = {"github.com": "github", "gitlab.com": "gitlab", "bitbucket.org": "bitbucket", "dev.azure.com": "azure",
+          "ssh.dev.azure.com": "azure", "codeberg.org": "forgejo", "gitea.com": "gitea"}
+# Antworten nach erfolgreicher Anmeldung, wenn der Server nur die Shell verweigert (ssh endet dann teils mit 255).
+SSH_AUTHENTICATED = ("Shell access is not supported", "shell request failed", "Interactive git shell is not enabled",
+                     "does not provide shell access", "successfully authenticated")
+SSH_UNREACHABLE = ("Could not resolve", "Connection refused", "timed out", "No route to host", "Network is unreachable",
+                   "Host key verification failed", "Connection closed", "Connection reset", "kex_exchange")
 
 
-def gitlab_ssh_user(ssh_alias, host, port):
-    """Konto, als das GitLab den Client-Schlüssel erkennt; None, wenn der Schlüssel (noch) fehlt."""
+def hosted_platform(url):
+    """Plattform eines bekannten öffentlichen Dienstes anhand des Hostnamens; None für eigene Instanzen."""
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return "azure" if host.endswith(".visualstudio.com") else HOSTED.get(host)
+
+
+def is_account(cfg):
+    """True, wenn die Instanz nur mit dem Konto des Betreibers per SSH verbunden ist (ohne Bot und Token)."""
+    return cfg.get("mode") == "konto" or cfg.get("platform", "forgejo") not in PLATFORMS
+
+
+def label_of(cfg):
+    return ACCOUNT_PRODUCTS.get(cfg.get("platform", "forgejo"), {}).get("label") or cfg.get("platform")
+
+
+def default_ssh_hostname(plat, host):
+    if plat == "azure" and (host == "dev.azure.com" or host.endswith(".visualstudio.com")):
+        return "ssh.dev.azure.com"
+    return host
+
+
+def account_remote(cfg, repo):
+    """Remote-URL über den SSH-Alias; `repo` ist eigentümer/name, gruppe/…/name bzw. org/projekt/name."""
+    if is_account(cfg) and cfg.get("platform") == "git":  # Pfad wie angegeben; absolut bleibt absolut
+        return f"ssh://{cfg['ssh_alias']}{repo}" if repo.startswith("/") else f"{cfg['ssh_alias']}:{repo}"
+    repo = repo.strip("/")
+    repo = repo[:-4] if repo.endswith(".git") else repo
+    form = ACCOUNT_PRODUCTS.get(cfg.get("platform"), {}).get("remote") if is_account(cfg) else None
+    if form == "v3":
+        return f"{cfg['ssh_alias']}:v3/{repo}"
+    if form == "ssh":
+        return f"ssh://{cfg['ssh_alias']}/{repo}.git"
+    return f"{cfg['ssh_alias']}:{repo}.git"
+
+
+def account_ssh_user(plat, ssh_alias, host, port):
+    """(angemeldet, konto) für den Client-Schlüssel; konto ist None, wenn die Plattform ihn nicht nennt."""
     p = run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh_alias], check=False, timeout=30)
     out = p.stdout + p.stderr
-    m = re.search(r"Welcome to GitLab, @([\w.-]+)!", out)
+    rx = ACCOUNT_PRODUCTS.get(plat, {}).get("greeting")
+    m = re.search(rx, out) if rx else None
     if m:
-        return m.group(1)
+        return True, m.group(1)
     if "Permission denied" in out:
+        return False, None
+    if any(e in out for e in SSH_AUTHENTICATED):
+        return True, None
+    # ssh meldet eigene Fehler mit 255; jede andere Antwort kommt vom Server, der den Schlüssel angenommen hat.
+    if p.returncode == 255 or any(e in out for e in SSH_UNREACHABLE):
+        raise Fail("ssh_unreachable", {"host": host, "port": port}, host=host, port=port, err=out.strip()[-200:] or "-")
+    return True, None
+
+
+def trusted_host_keys(plat, url):
+    """Host-Keys aus einer HTTPS-Quelle des Anbieters (GitHub, Bitbucket Cloud); None, wenn es keine gibt."""
+    u = urllib.parse.urlparse(url)
+    host = u.hostname
+    if u.scheme != "https":  # über HTTP könnte jeder Host-Keys unterschieben
         return None
-    raise Fail("ssh_unreachable", {"host": host, "port": port}, host=host, port=port, err=out.strip()[-200:] or "-")
+    try:
+        if plat == "github":
+            status, data = get_json("https://api.github.com/meta" if host == "github.com" else url + "/api/v3/meta", 10)
+            keys = data.get("ssh_keys") if status == 200 and isinstance(data, dict) else None
+            return [" ".join(k.split()[:2]) for k in keys] or None if keys else None
+        if plat == "bitbucket" and host == "bitbucket.org":
+            with urllib.request.urlopen("https://bitbucket.org/site/ssh", timeout=10) as r:
+                text = r.read().decode("utf-8", "replace")
+            keys = []
+            for parts in (line.split() for line in text.splitlines()):
+                i = next((i for i, tok in enumerate(parts[:-1]) if tok.startswith(("ssh-", "ecdsa-"))), None)
+                if i is not None:
+                    keys.append(f"{parts[i]} {parts[i + 1]}")
+            return keys or None
+    except (Fail, urllib.error.URLError, OSError, ValueError):
+        return None
+    return None
 
 
 def fingerprints(keys):
@@ -1246,38 +1501,51 @@ def fingerprints(keys):
     return [" ".join(line.split()[i] for i in (1, 3)) for line in out.splitlines() if len(line.split()) >= 4]
 
 
-def setup_gitlab(args, cfg, inst, client, warnings):
-    """GitLab ohne Token: Client-Schlüssel, Host-Key-Pinning und SSH-Alias für das Konto des Betreibers."""
-    hostname = args.ssh_hostname or cfg.get("ssh_hostname") or urllib.parse.urlparse(cfg["url"]).hostname
-    port = args.ssh_port or cfg.get("ssh_port") or 22
+def setup_account(args, cfg, inst, client, warnings):
+    """Ohne Token: Client-Schlüssel, Host-Key-Pinning und SSH-Alias für das Konto des Betreibers."""
+    plat = cfg["platform"]
+    prod = ACCOUNT_PRODUCTS[plat]
+    url_host = urllib.parse.urlparse(cfg["url"]).hostname
+    standard = default_ssh_hostname(plat, url_host)
+    hostname = args.ssh_hostname or cfg.get("ssh_hostname") or standard
+    port = args.ssh_port or cfg.get("ssh_port") or prod.get("ssh_port", 22)
     keyfile = keyfile_for(inst)
     private_dir(keyfile.parent)
     if not keyfile.exists():
-        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"{NAME}-{client}@{inst}", "-f", str(keyfile)])
-    pub = " ".join(Path(str(keyfile) + ".pub").read_text().split()[:2])
+        typ = ["-t", "rsa", "-b", "4096"] if prod.get("key_type") == "rsa" else ["-t", "ed25519"]
+        run(["ssh-keygen", "-q", *typ, "-N", "", "-C", f"{NAME}-{client}@{inst}", "-f", str(keyfile)])
+    pub = " ".join(Path(str(keyfile) + ".pub").read_text(encoding="utf-8").split()[:2])
     if cfg.get("pinned") != [hostname, port] or not cfg.get("host_keys"):
-        keys = keyscan(Host(), hostname, port)
+        keys = trusted_host_keys(plat, cfg["url"]) if hostname == standard and port == 22 else None
         if not keys:
-            raise Fail("ssh_unreachable", {"host": hostname, "port": port}, host=hostname, port=port, err="ssh-keyscan")
+            keys = keyscan(Host(), hostname, port)
+            if not keys:
+                raise Fail("ssh_unreachable", {"host": hostname, "port": port}, host=hostname, port=port, err="ssh-keyscan")
+            if not is_loopback(hostname):
+                source = (prod.get("fingerprints") or "").format(url=cfg["url"])
+                warnings.append(t("w_hostkey_tofu", host=hostname, port=port, url=source) if source
+                                else t("w_hostkey_tofu_generic", host=hostname, port=port))
         update_known_hosts(inst, keys)
         cfg["host_keys"] = fingerprints(keys)
         cfg["pinned"] = [hostname, port]
-        if not is_loopback(hostname):
-            warnings.append(t("w_hostkey_tofu", host=hostname, port=port,
-                              url=f"{cfg['url']}/help/instance_configuration#ssh-host-keys-fingerprints"))
-    update_ssh_config(inst, hostname, port, keyfile)
-    cfg.pop("bot", None)
-    cfg.update({"ssh_alias": alias(inst), "ssh_hostname": hostname, "ssh_port": port, "mode": "konto"})
+    ssh_user = args.ssh_user or cfg.get("ssh_user") or "git"
+    update_ssh_config(inst, hostname, port, keyfile, user=ssh_user)
+    for key in ("bot", "container", "admin_exec", "config", "mcp_server", "mcp_port", "mcp_url", "token_name"):
+        cfg.pop(key, None)
+    cfg.update({"ssh_alias": alias(inst), "ssh_hostname": hostname, "ssh_port": port, "ssh_user": ssh_user,
+                "mode": "konto"})
     save_config(inst, cfg)
-    account = gitlab_ssh_user(alias(inst), hostname, port)
-    if not account:
-        url = cfg["url"] + GITLAB_KEYS_PATH
-        raise Fail("ssh_key_required", {"public_key": pub, "title": f"{NAME}-{client}", "add_key_url": url,
-                                        "host_key_fingerprints": cfg["host_keys"], "warnings": warnings},
-                   url=url, title=f"{NAME}-{client}")
+    authenticated, account = account_ssh_user(plat, alias(inst), hostname, port)
+    if not authenticated:
+        keys_url = prod["keys"].format(url=cfg["url"]) if prod.get("keys") else None
+        details = {"public_key": pub, "title": f"{NAME}-{client}", "add_key_url": keys_url,
+                   "host_key_fingerprints": cfg["host_keys"], "warnings": warnings}
+        if keys_url:
+            raise Fail("ssh_key_required", details, label=prod["label"], url=keys_url, title=f"{NAME}-{client}")
+        raise Fail("ssh_key_required_generic", details, host=hostname, title=f"{NAME}-{client}")
     cfg["account"] = account
     save_config(inst, cfg)
-    return {"instance": inst, "url": cfg["url"], "platform": "gitlab", "mode": "konto", "account": account,
+    return {"instance": inst, "url": cfg["url"], "platform": plat, "mode": "konto", "account": account,
             "client": client, "ssh_alias": alias(inst), "ssh_hostname": hostname, "ssh_port": port,
             "host_key_fingerprints": cfg["host_keys"]}, warnings
 
@@ -1286,8 +1554,8 @@ PLATFORMS = {"forgejo": Forgejo, "gitea": Gitea}
 
 
 def adapter(cfg, operator=None):
-    if cfg.get("platform") == "gitlab":
-        raise Fail("gitlab_unsupported")
+    if is_account(cfg):
+        raise Fail("account_unsupported", label=label_of(cfg))
     use_ca(cfg.get("ca_cert"))
     return PLATFORMS[cfg.get("platform", "forgejo")](cfg, operator)
 
@@ -1304,7 +1572,7 @@ def migrate_legacy():
         inst = old_cfg.parent.name
         if inst_dir(inst).exists():
             continue
-        cfg = json.loads(old_cfg.read_text())
+        cfg = json.loads(old_cfg.read_text(encoding="utf-8"))
         private_dir(config_root())
         shutil.move(str(old_cfg.parent), str(inst_dir(inst)))
         for suffix in ("", ".pub"):
@@ -1313,7 +1581,7 @@ def migrate_legacy():
                 src.rename(Path(str(keyfile_for(inst)) + suffix))
         kh = home() / ".ssh" / "known_hosts"
         old_prefix = alias(inst, LEGACY) + " "
-        keys = [line[len(old_prefix):] for line in (kh.read_text().splitlines() if kh.exists() else [])
+        keys = [line[len(old_prefix):] for line in (kh.read_text(encoding="utf-8").splitlines() if kh.exists() else [])
                 if line.startswith(old_prefix)]
         update_known_hosts(inst, [], remove=True, name=LEGACY)
         update_known_hosts(inst, keys)
@@ -1323,20 +1591,20 @@ def migrate_legacy():
                               user=cfg.get("ssh_user", "git"))
         old_server = cfg.pop("mcp_server", None)
         if old_server:
-            run(["claude", "mcp", "remove", old_server, "-s", "user"], check=False)
+            run([claude_cli(), "mcp", "remove", old_server, "-s", "user"], check=False)
         cfg.update({"platform": cfg.get("platform", "forgejo"), "instance": inst, "ssh_alias": alias(inst),
                     "token_name": LEGACY_PREFIXES[1] + cfg.get("client", ""), "migrated_from": LEGACY})
         cfg["dirs"] = sorted(set(cfg.get("dirs", [])) | {str(Path.cwd())})
         for d in cfg["dirs"]:
             relink_dir(Path(d), inst)
-        (inst_dir(inst) / "start-mcp").unlink(missing_ok=True)
+        starter_path(inst).unlink(missing_ok=True)
         save_config(inst, cfg)
         if old_server:
             try:
-                body, _ = adapter(cfg).mcp_setup(inst)
-                if body:
-                    starter, _ = write_starter(inst, cfg, body)
-                    cfg["mcp_server"], _ = register_mcp(alias(inst), starter)
+                spec, _ = adapter(cfg).mcp_setup(inst)
+                if spec:
+                    starter, _ = write_starter(inst, cfg, spec)
+                    cfg["mcp_server"], _ = register_mcp(alias(inst), starter_command(starter))
                     save_config(inst, cfg)
             except Fail:
                 pass
@@ -1355,12 +1623,12 @@ def relink_dir(workdir, inst):
     if cur.startswith(old):
         run(git + ["remote", "set-url", "origin", alias(inst) + ":" + cur[len(old):]], check=False)
     md = workdir / "CLAUDE.md"
-    if md.exists() and LEGACY_MD[0] in md.read_text():
-        text = md.read_text()
+    if md.exists() and LEGACY_MD[0] in md.read_text(encoding="utf-8"):
+        text = md.read_text(encoding="utf-8")
         block = re.search(re.escape(LEGACY_MD[0]) + r"\n(.*?)\n" + re.escape(LEGACY_MD[1]), text, re.S)
         if block:
             note = block.group(1).replace(alias(inst, LEGACY), alias(inst))
-            md.write_text(replace_block(text, *LEGACY_MD, f"{MD_BEGIN}\n{note}\n{MD_END}\n"))
+            md.write_text(replace_block(text, *LEGACY_MD, f"{MD_BEGIN}\n{note}\n{MD_END}\n"), encoding="utf-8")
 
 
 # --------------------------------------------------------------------------- Unterbefehle
@@ -1381,6 +1649,14 @@ def cmd_discover(args):
         m = re.match(r"(https?://[^/]+)", remote)
         if m:
             add(m.group(1), "git-remote")
+        m = re.match(r"(?:ssh://)?[^@/]+@([^:/]+)[:/]", remote)  # git@github.com:… bzw. ssh://git@host/…
+        if m and hosted_platform("https://" + m.group(1)):
+            org = re.search(r"[:/]v3/([^/]+)/", remote)  # Azure DevOps: Organisation gehört zur Adresse
+            host = m.group(1)
+            if hosted_platform("https://" + host) == "azure":
+                host = "dev.azure.com" + (f"/{org.group(1)}" if org else "")
+            add("https://" + host, "git-remote")
+
         m = re.match(rf"(?:{NAME}|{LEGACY})-([a-z0-9-]+):", remote)
         if m and load_config(m.group(1)):
             add(load_config(m.group(1))["url"], "git-remote", instance=m.group(1))
@@ -1460,8 +1736,8 @@ services:
     container_name: {args.container}
     restart: always
     environment:
-      - USER_UID={os.getuid()}
-      - USER_GID={os.getgid()}
+      - USER_UID={getattr(os, "getuid", lambda: 1000)()}
+      - USER_GID={getattr(os, "getgid", lambda: 1000)()}
       - FORGEJO__security__INSTALL_LOCK=true
       - FORGEJO__security__SECRET_KEY={secrets.token_hex(32)}
       - FORGEJO__server__ROOT_URL={url}/
@@ -1507,7 +1783,7 @@ def ensure_client_key(a, inst, client):
     private_dir(keyfile.parent)
     if not keyfile.exists():
         run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"{NAME}-{client}@{inst}", "-f", str(keyfile)])
-    pub = " ".join(Path(str(keyfile) + ".pub").read_text().split()[:2])
+    pub = " ".join(Path(str(keyfile) + ".pub").read_text(encoding="utf-8").split()[:2])
     keys = a.bot_keys()
     if any(k["key"] == pub for k in keys):
         return keyfile
@@ -1522,7 +1798,7 @@ def ensure_client_token(a, inst, cfg, client):
     """Behält einen gültigen Token mit aktuellem Namen und allen Scopes; sonst neu erzeugen und Altlasten entfernen."""
     path = inst_dir(inst) / "token"
     name = CLIENT_TOKEN_PREFIX + client
-    if path.exists() and cfg.get("token_name", name) == name and a.bot_token_valid(path.read_text().strip()):
+    if path.exists() and cfg.get("token_name", name) == name and a.bot_token_valid(path.read_text(encoding="utf-8").strip()):
         scopes = a.bot_token_scopes(name)
         if scopes is None or set(a.client_scopes) <= set(scopes):
             return None
@@ -1539,6 +1815,8 @@ def cmd_setup(args):
     migrate_notes = migrate_legacy()
     client = valid_name(args.client or slug(socket.gethostname()))
     url = args.url.rstrip("/")
+    if "://" not in url:
+        url = "https://" + url
     u = urllib.parse.urlparse(url)
     web_port = u.port or (443 if u.scheme == "https" else 80)
     remote = args.ssh_host
@@ -1547,27 +1825,29 @@ def cmd_setup(args):
     ca = old.get("ca_cert")
     if args.ca_cert:
         ca = str(inst_dir(inst) / "ca.pem")
-        write_private(Path(ca), Path(args.ca_cert).expanduser().read_text())
+        write_private(Path(ca), Path(args.ca_cert).expanduser().read_text(encoding="utf-8"))
     use_ca(ca)
     plat = args.platform or old.get("platform")
-    if plat:
-        detected = plat  # vorgegeben oder gespeichert; hinter einem Anmelde-Proxy geht Erkennung nicht
-        if not remote and plat != "gitlab":  # GitLab: es geht nie ein Token über HTTP
-            check_transport(url)
-    elif not remote:
-        check_transport(url)
-        detected, _ = detect_platform(url)
-    else:
-        with Tunnel(remote, web_port) as base:
-            detected, _ = detect_platform(base)
-    if not detected:
+    if not plat:  # Erkennung ohne Token; hinter einem Anmelde-Proxy geht sie nicht, dann `--plattform`
+        if remote:
+            with Tunnel(remote, web_port) as base:
+                plat, _ = detect_platform(base)
+        else:
+            plat, _ = detect_platform(url)
+    if not plat:
         raise Fail("unsupported_platform", url=url)
-    plat = plat or detected
+    admin_given = bool(args.container or args.admin_exec)
+    account = (plat not in PLATFORMS or args.account or hosted_platform(url) is not None
+               or (old.get("mode") == "konto" and not admin_given))
+    if account and old and not is_account(old) and (old.get("token_name") or old.get("mcp_server")):
+        raise Fail("mode_switch", {"client": old.get("client")}, inst=inst, client=old.get("client") or client)
+    if not account and not remote:
+        check_transport(url)  # nur im Admin-Modus gehen Tokens über HTTP
     cfg = {**old, "url": url, "platform": plat, "instance": inst, "ssh_host": remote, "web_port": web_port,
            "client": client, "bot": BOT, "ca_cert": ca}
     if args.ssh_port:
         cfg["ssh_port"] = args.ssh_port
-    if plat in PLATFORMS:
+    if not account:
         container, admin_exec = args.container or old.get("container"), args.admin_exec or old.get("admin_exec")
         if not container and not admin_exec:
             for c in Host(remote).containers():
@@ -1581,8 +1861,9 @@ def cmd_setup(args):
     if args.operator:
         cfg["operator"] = args.operator
     warnings = list(migrate_notes)
-    if plat == "gitlab":
-        return setup_gitlab(args, cfg, inst, client, warnings)
+    if account:
+        return setup_account(args, cfg, inst, client, warnings)
+    cfg.pop("mode", None)
     with adapter(cfg, args.operator) as a:
         cfg["operator"] = a.operator
         ini, health = a.health()
@@ -1605,13 +1886,14 @@ def cmd_setup(args):
     warnings += a.warnings
     server = check = None
     if not args.no_mcp:
-        body, notes = a.mcp_setup(inst)
+        spec, notes = a.mcp_setup(inst)
         warnings += notes
-        if body:
-            starter, starter_changed = write_starter(inst, cfg, body)
-            server, registration_changed = register_mcp(alias(inst), starter)
+        if spec:
+            starter, starter_changed = write_starter(inst, cfg, spec)
+            command = starter_command(starter)
+            server, registration_changed = register_mcp(alias(inst), command)
             cfg["mcp_server"] = server
-            check = mcp_check(starter, BOT)
+            check = mcp_check(command, BOT)
             if check.get("step") == "login":
                 warnings.append(t("w_mcp_login", server=server, login=check["login"], bot=BOT,
                                   token=inst_dir(inst) / "token"))
@@ -1644,9 +1926,11 @@ def cmd_orgs(args):
 
 def git_identity(workdir):
     """{"name", "email"} der Git-Konfiguration, die für Commits in `workdir` gilt; None, wenn eines fehlt."""
-    own = workdir.is_dir() and run(["git", "-C", str(workdir), "rev-parse", "--show-toplevel"],
-                                   check=False).stdout.strip() == str(workdir)
-    base = ["git", "-C", str(workdir) if own else "/"]  # außerhalb eines eigenen Repos: nur global/system
+    top = run(["git", "-C", str(workdir), "rev-parse", "--show-toplevel"], check=False).stdout.strip() \
+        if workdir.is_dir() else ""
+    # Git meldet unter Windows `C:/…` statt `C:\…`, unter macOS aufgelöste Symlinks: als Pfade vergleichen.
+    own = bool(top) and Path(top).resolve() == workdir.resolve()
+    base = ["git", "-C", str(workdir) if own else str(Path(workdir.anchor or "/"))]  # sonst nur global/system
     ident = {k: run(base + ["config", "--get", f"user.{k}"], check=False).stdout.strip() for k in ("name", "email")}
     return ident if all(ident.values()) else None
 
@@ -1732,7 +2016,7 @@ def local_dir_blockers(workdir, remote):
     dirty = [line[3:] for line in run(git + ["status", "--porcelain"]).stdout.splitlines()]
     md = workdir / "CLAUDE.md"
     if dirty == ["CLAUDE.md"]:
-        rest = replace_block(replace_block(md.read_text(), MD_BEGIN, MD_END, ""), *LEGACY_MD, "")
+        rest = replace_block(replace_block(md.read_text(encoding="utf-8"), MD_BEGIN, MD_END, ""), *LEGACY_MD, "")
         if not rest.strip():
             dirty = []  # nur der Hinweis, den `repo` selbst geschrieben hat
     if dirty:
@@ -1761,13 +2045,21 @@ def cmd_delete(args):
         if blockers:
             warnings.append(t("w_local_kept", dir=str(workdir), reasons=", ".join(blockers)))
         else:
-            shutil.rmtree(workdir)
+            rmtree(workdir)
             local_deleted = True
     if workdir:
         cfg["dirs"] = [d for d in cfg.get("dirs", []) if d != str(workdir) or not local_deleted]
         save_config(inst, cfg)
     return {"instance": inst, "repo": args.repo, "deleted": True,
             "local_dir": str(workdir) if workdir else None, "local_deleted": local_deleted}, warnings
+
+
+def rmtree(path):
+    """Wie shutil.rmtree; unter Windows sind Git-Objekte schreibgeschützt und werden vorher freigegeben."""
+    def unlock(fn, p, _exc):
+        os.chmod(p, 0o700)
+        fn(p)
+    shutil.rmtree(path, **({"onexc": unlock} if sys.version_info >= (3, 12) else {"onerror": unlock}))
 
 
 def client_of(token_name):
@@ -1779,27 +2071,29 @@ def client_of(token_name):
 
 def revoke_local(inst, cfg):
     if cfg.get("mcp_server"):
-        run(["claude", "mcp", "remove", cfg["mcp_server"], "-s", "user"], check=False)
+        run([claude_cli(), "mcp", "remove", cfg["mcp_server"], "-s", "user"], check=False)
     update_ssh_config(inst, "", 0, "", remove=True)
     update_known_hosts(inst, [], remove=True)
     for suffix in ("", ".pub"):
         Path(str(keyfile_for(inst)) + suffix).unlink(missing_ok=True)
-    for name in ("token", "start-mcp", "config.json"):
+    for name in ("token", "start-mcp", "start-mcp.py", "config.json"):
         (inst_dir(inst) / name).unlink(missing_ok=True)
 
 
 def cmd_revoke(args):
     notes = migrate_legacy()
     inst, cfg = pick_instance(args.instanz)
-    if cfg.get("platform") == "gitlab":
+    if is_account(cfg):
         client = cfg.get("client")
         if not args.client:
             raise Fail("client_required", {"clients": [client], "this_client": client}, clients=client)
         if args.client != client:
             raise Fail("client_unknown", {"clients": [client]}, client=args.client)
         revoke_local(inst, cfg)
-        return {"instance": inst, "revoked": client, "local_cleanup": True}, notes + [
-            t("w_gitlab_revoke", title=f"{NAME}-{client}", url=cfg["url"] + GITLAB_KEYS_PATH)]
+        keys = ACCOUNT_PRODUCTS.get(cfg.get("platform"), {}).get("keys")
+        hint = (t("w_account_revoke", title=f"{NAME}-{client}", label=label_of(cfg), url=keys.format(url=cfg["url"]))
+                if keys else t("w_account_revoke_generic", title=f"{NAME}-{client}", host=cfg.get("ssh_hostname")))
+        return {"instance": inst, "revoked": client, "local_cleanup": True}, notes + [hint]
     with adapter(cfg) as a:
         names = a.bot_token_names()
         keys = a.bot_keys()
@@ -1824,9 +2118,9 @@ def cmd_revoke(args):
 def cmd_dependency(args):
     notes = migrate_legacy()
     inst, cfg = pick_instance(args.instanz)
-    if cfg.get("platform") == "gitlab":
-        raise Fail("gitlab_unsupported")
-    token = (inst_dir(inst) / "token").read_text().strip()
+    if is_account(cfg):
+        raise Fail("account_unsupported", label=label_of(cfg))
+    token = (inst_dir(inst) / "token").read_text(encoding="utf-8").strip()
     use_ca(cfg.get("ca_cert"))
     cls = PLATFORMS[cfg.get("platform", "forgejo")]
     tunnel = Tunnel(cfg["ssh_host"], cfg["web_port"]) if cfg.get("ssh_host") else None  # eigener freier Port
@@ -1849,9 +2143,9 @@ def cmd_connect(args):
     notes = migrate_legacy()
     inst, cfg = pick_instance(args.instanz)
     workdir = Path(args.dir).resolve()
-    remote = f"{cfg['ssh_alias']}:{args.repo}.git"
+    remote = account_remote(cfg, args.repo)
     granted = False
-    if cfg.get("platform", "forgejo") in PLATFORMS:  # Bot eintragen, sonst hätte er keinen Zugriff
+    if not is_account(cfg):  # Bot eintragen, sonst hätte er keinen Zugriff
         with adapter(cfg) as a:
             require_identity(args, workdir, lambda: a.user_info(a.operator))
             if a.get_repo(args.repo) is None:
@@ -1874,8 +2168,9 @@ def cmd_connect(args):
         notes.append(t("w_remote_conflict", current=current.stdout.strip(), wanted=remote))
     set_identity(args, workdir)
     plat = cfg.get("platform", "forgejo")
-    if plat == "gitlab":
-        note = t("gitlab_md", repo=args.repo, inst=inst, account=cfg.get("account", "?"), alias=cfg["ssh_alias"])
+    if is_account(cfg):
+        note = t("account_md", label=label_of(cfg), repo=args.repo, inst=inst, account=cfg.get("account") or "?",
+                 alias=cfg["ssh_alias"])
     else:
         note = t("connect_md", platform=PLATFORMS[plat].label, repo=args.repo, inst=inst, alias=cfg["ssh_alias"],
                  server=cfg.get("mcp_server") or alias(inst))
@@ -1889,7 +2184,7 @@ def cmd_connect(args):
 COMMANDS = {
     "forgejo": ["einrichten", "verbinden", "repo", "freigeben", "abhaengigkeit", "archivieren", "loeschen", "widerrufen"],
     "gitea": ["einrichten", "verbinden", "repo", "freigeben", "abhaengigkeit", "archivieren", "loeschen", "widerrufen"],
-    "gitlab": ["einrichten", "verbinden", "widerrufen"],
+    "konto": ["einrichten", "verbinden", "widerrufen"],
 }
 EN_NAMES = {"einrichten": "setup", "verbinden": "connect", "freigeben": "grant", "abhaengigkeit": "dependency",
             "archivieren": "archive", "loeschen": "delete", "widerrufen": "revoke", "repo": "repo"}
@@ -1902,8 +2197,9 @@ def cmd_overview(args):
     for inst, cfg in all_configs().items():
         plat = cfg.get("platform", "forgejo")
         cmds = []
-        for c in COMMANDS[plat]:
-            key = f"c_{c}_{plat}" if f"c_{c}_{plat}" in MSG else f"c_{c}"
+        mode = "konto" if is_account(cfg) else plat
+        for c in COMMANDS[mode]:
+            key = f"c_{c}_{mode}" if f"c_{c}_{mode}" in MSG else f"c_{c}"
             cmds.append({"command": c if LANG == "de" else EN_NAMES[c], "description": t(key)})
         instances.append({"instance": inst, "platform": plat, "url": cfg.get("url"),
                           "account": cfg.get("account") or cfg.get("operator"), "commands": cmds})
@@ -1945,10 +2241,15 @@ def build_parser():
 
     s = sub.add_parser("einrichten", aliases=["setup"], help="Bot, Schlüssel, Token, MCP einrichten / set up")
     s.add_argument("--url", required=True)
-    s.add_argument("--plattform", "--platform", dest="platform", choices=[*PLATFORMS, "gitlab"])
+    s.add_argument("--plattform", "--platform", dest="platform", choices=list(ACCOUNT_PRODUCTS))
+    s.add_argument("--konto", "--account", dest="account", action="store_true",
+                   help="nur das eigene Konto per SSH verbinden, ohne Bot und MCP-Server / own account over SSH only")
+
     s.add_argument("--ssh-host")
     s.add_argument("--ssh-port", type=int)
     s.add_argument("--ssh-hostname", help="SSH-Ziel, falls abweichend vom Web-Host (z. B. interne Adresse)")
+    s.add_argument("--ssh-user", help="SSH-Benutzer im Konto-Modus (Standard: git) / SSH user in account mode")
+
     s.add_argument("--ca-cert", help="Zertifikat einer internen Zertifizierungsstelle (PEM) / internal CA certificate")
     s.add_argument("--container")
     s.add_argument("--admin-exec")
@@ -2021,7 +2322,13 @@ def build_parser():
 def main(argv=None):
     global LANG
     args = build_parser().parse_args(argv)
-    LANG = args.lang or ("de" if os.environ.get("LANG", "").startswith("de") else "en")
+    sys_lang = (os.environ.get("LANG") or locale.getlocale()[0] or "").lower()  # Windows: `German_Germany`
+    LANG = args.lang or ("de" if sys_lang.startswith(("de", "german")) else "en")
+
+    for stream in (sys.stdout, sys.stderr):  # Windows-Konsolen nutzen sonst cp1252 und scheitern an „…“
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
     try:
         res = args.fn(args)
         result, warnings = res if isinstance(res, tuple) else (res, [])

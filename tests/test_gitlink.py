@@ -24,6 +24,10 @@ class SandboxHome(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self._old_home = os.environ.get("HOME")
         os.environ["HOME"] = self._tmp.name
+        old_profile = os.environ.get("USERPROFILE")  # unter Windows maßgeblich
+        os.environ["USERPROFILE"] = self._tmp.name
+        self.addCleanup(lambda: os.environ.pop("USERPROFILE") if old_profile is None
+                        else os.environ.__setitem__("USERPROFILE", old_profile))
         self.home = Path(self._tmp.name)
         for name, value in (("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", None)):  # keine fremde Git-Identität
             self.addCleanup(lambda n=name, v=os.environ.get(name): os.environ.pop(n, None) if v is None else os.environ.__setitem__(n, v))
@@ -149,21 +153,37 @@ class McpRegistration(SandboxHome):
 
     def test_unchanged_registration_is_left_alone(self):
         calls = self.fake_claude(0, self.GET_OUTPUT.format(cmd="/s/start-mcp", args=""))
-        self.assertEqual(gitlink.register_mcp("gitlink-x", "/s/start-mcp"), ("gitlink-x", False))
+        self.assertEqual(gitlink.register_mcp("gitlink-x", ["/s/start-mcp"]), ("gitlink-x", False))
         self.assertEqual(calls, ["get"])
 
     def test_missing_or_different_registration_is_replaced(self):
         for code, out in ((1, ""), (0, self.GET_OUTPUT.format(cmd="/alt/start-mcp", args="")),
                           (0, self.GET_OUTPUT.format(cmd="/s/start-mcp", args="--x"))):
             calls = self.fake_claude(code, out)
-            self.assertEqual(gitlink.register_mcp("gitlink-x", "/s/start-mcp"), ("gitlink-x", True))
+            self.assertEqual(gitlink.register_mcp("gitlink-x", ["/s/start-mcp"]), ("gitlink-x", True))
             self.assertEqual(calls, ["get", "remove", "add"])
 
     def test_starter_reports_change_only_when_content_differs(self):
         cfg = {"mcp_url": "http://localhost:3000"}
-        self.assertTrue(gitlink.write_starter("x", cfg, "exec /bin/a")[1])
-        self.assertFalse(gitlink.write_starter("x", cfg, "exec /bin/a")[1])
-        self.assertTrue(gitlink.write_starter("x", cfg, "exec /bin/b")[1])
+        a, b = {"argv": ["/bin/a"], "token_env": "T"}, {"argv": ["/bin/b"], "token_env": "T"}
+        self.assertTrue(gitlink.write_starter("x", cfg, a)[1])
+        self.assertFalse(gitlink.write_starter("x", cfg, a)[1])
+        self.assertTrue(gitlink.write_starter("x", cfg, b)[1])
+
+    def test_windows_starter_is_python_and_registered_via_interpreter(self):
+        self.addCleanup(setattr, gitlink, "WINDOWS", gitlink.WINDOWS)
+        gitlink.WINDOWS = True
+        cfg = {"mcp_url": "http://127.0.0.1:9", "ssh_host": "box", "mcp_port": 9, "web_port": 3000}
+        path, _ = gitlink.write_starter("x", cfg, {"argv": ["C:/bin/forgejo-mcp.exe", "--url", "u"], "token_env": "T"})
+        self.assertEqual(path.name, "start-mcp.py")
+        compile(path.read_text(encoding="utf-8"), str(path), "exec")
+        self.assertIn("TUNNEL = ('box', 9, 3000)", path.read_text(encoding="utf-8"))
+        self.assertEqual(gitlink.starter_command(path), [sys.executable, str(path)])
+
+    def test_windows_registration_compares_interpreter_and_args(self):
+        calls = self.fake_claude(0, self.GET_OUTPUT.format(cmd="C:/py/python.exe", args="C:/s/start-mcp.py"))
+        self.assertEqual(gitlink.register_mcp("gitlink-x", ["C:/py/python.exe", "C:/s/start-mcp.py"]), ("gitlink-x", False))
+        self.assertEqual(calls, ["get"])
 
 
 class McpCheck(SandboxHome):
@@ -193,9 +213,8 @@ for line in sys.stdin:
 
     def starter(self, mode="ok", login="claude-bot"):
         path = self.home / f"start-{mode}"
-        path.write_text(self.SERVER.format(python=sys.executable, mode=mode, login=login))
-        path.chmod(0o700)
-        return path
+        path.write_text(self.SERVER.format(python=sys.executable, mode=mode, login=login), encoding="utf-8")
+        return [sys.executable, str(path)]
 
     def test_healthy_server(self):
         self.assertEqual(gitlink.mcp_check(self.starter(), "claude-bot"),
@@ -209,7 +228,7 @@ for line in sys.stdin:
         res = gitlink.mcp_check(self.starter("silent"), "claude-bot", timeout=1)
         self.assertEqual((res["ok"], res["step"]), (False, "initialize"))
         self.assertIn("1 s", res["error"])
-        res = gitlink.mcp_check(self.home / "fehlt", "claude-bot")
+        res = gitlink.mcp_check([str(self.home / "fehlt")], "claude-bot")
         self.assertEqual(res["step"], "start")
 
 
@@ -682,21 +701,21 @@ class InternalCa(SandboxHome):
         self.assertEqual(gitlink.detect_platform(url), ("gitlab", None))
 
     def test_starter_exports_ca_for_mcp_servers(self):
-        path, _ = gitlink.write_starter("x", {"mcp_url": "https://g", "ca_cert": "/c/ca.pem"}, "exec /bin/a")
+        path, _ = gitlink.write_starter("x", {"mcp_url": "https://g", "ca_cert": "/c/ca.pem"}, {"argv": ["/bin/a"]})
         self.assertIn("export NODE_EXTRA_CA_CERTS=/c/ca.pem SSL_CERT_FILE=/c/ca.pem\n", path.read_text())
 
 
 # --------------------------------------------------------------------------- GitLab-Adapter
 
-class GitLabAccount(SandboxHome):
-    """GitLab ohne Token: nur SSH-Schlüssel, Host-Key und Alias für das Konto des Betreibers."""
+class AccountSandbox(SandboxHome):
+    """Konto-Modus ohne Netz: Host-Key-Scan, `ssh -T` und `git ls-remote` sind nachgebaut."""
 
     def setUp(self):
         super().setUp()
         self.user = None
         self.scans = []
         patches = {"keyscan": lambda host, name, port: self.scans.append((name, port)) or ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"],
-                   "gitlab_ssh_user": lambda a, h, p: self.user,
+                   "account_ssh_user": lambda plat, a, h, p: (self.user is not None, self.user),
                    "remote_access": lambda remote: (self.user is not None, "denied")}
         for name, fn in patches.items():
             self.addCleanup(setattr, gitlink, name, getattr(gitlink, name))
@@ -711,6 +730,11 @@ class GitLabAccount(SandboxHome):
     def setup(self):
         return self.cli("einrichten", "--url", "https://gitlab.example.org", "--plattform", "gitlab",
                         "--ssh-hostname", "10.0.0.5", "--client", "box")
+
+
+
+class GitLabAccount(AccountSandbox):
+    """GitLab ohne Token: nur SSH-Schlüssel, Host-Key und Alias für das Konto des Betreibers."""
 
     def test_setup_asks_for_key_then_confirms_account(self):
         out = self.setup()
@@ -790,11 +814,122 @@ class GitLabAccount(SandboxHome):
         self.setup()
         for argv in (["repo", "--name", "x", "--privat"], ["archivieren", "--repo", "a/b"], ["freigeben", "a/b"],
                      ["abhaengigkeit", "--repo", "a/b", "--issue", "1"]):
-            self.assertEqual(self.cli(*argv)["error"], "gitlab_unsupported", argv)
+            self.assertEqual(self.cli(*argv)["error"], "account_unsupported", argv)
         out = self.cli("widerrufen", "--client", "box", "--lokal")
         self.assertTrue(out["ok"])
         self.assertIn("/-/user_settings/ssh_keys", out["warnings"][-1])
         self.assertFalse((self.home / ".ssh" / "gitlink_gitlab-example-org-443").exists())
+
+
+class AnyGitProduct(AccountSandbox):
+    """Konto-Modus für GitHub, Bitbucket, Azure DevOps, Forgejo ohne Admin-Zugang und jeden Git-Server per SSH."""
+
+    def setUp(self):
+        super().setUp()
+        self.trusted = None
+        self.keygen = []
+        orig_run = gitlink.run
+
+        def run(cmd, **kw):
+            if cmd[0] == "ssh-keygen" and "-f" in cmd and "-lf" not in cmd:
+                self.keygen.append(cmd)
+            return orig_run(cmd, **kw)
+        for name, fn in {"trusted_host_keys": lambda plat, url: self.trusted, "run": run}.items():
+            self.addCleanup(setattr, gitlink, name, getattr(gitlink, name))
+            setattr(gitlink, name, fn)
+
+    def test_hosted_services_are_detected_by_name(self):
+        for url, plat in (("https://github.com", "github"), ("https://gitlab.com", "gitlab"),
+                          ("https://bitbucket.org", "bitbucket"), ("https://dev.azure.com/org", "azure"),
+                          ("https://org.visualstudio.com", "azure"), ("https://codeberg.org", "forgejo")):
+            self.assertEqual(gitlink.detect_platform(url), (plat, None), url)
+
+    def test_github_pins_keys_from_https_without_tofu_warning(self):
+        self.trusted = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"]
+        out = self.cli("einrichten", "--url", "github.com", "--client", "box")
+        self.assertEqual(out["error"], "ssh_key_required")
+        self.assertEqual(out["details"]["add_key_url"], "https://github.com/settings/keys")
+        self.assertIn("GitHub", out["message"])
+        self.assertEqual(self.scans, [])  # kein ssh-keyscan
+        self.assertEqual(out["details"]["warnings"], [])
+        self.user = "octo"
+        out = self.cli("einrichten", "--url", "https://github.com", "--client", "box")
+        self.assertEqual((out["result"]["platform"], out["result"]["account"]), ("github", "octo"))
+        work = self.home / "w"
+        out = self.cli("verbinden", "--repo", "octo/app", "--dir", str(work), "--git-name", "O", "--git-email", "o@o")
+        self.assertEqual(out["result"]["ssh_remote"], "gitlink-github-com-443:octo/app.git")
+        self.assertIn("GitHub", (work / "CLAUDE.md").read_text(encoding="utf-8"))
+
+    def test_azure_uses_rsa_ssh_host_and_v3_remote(self):
+        out = self.cli("einrichten", "--url", "https://dev.azure.com/acme", "--client", "box")
+        self.assertEqual(out["error"], "ssh_key_required")
+        self.assertEqual(out["details"]["add_key_url"], "https://dev.azure.com/acme/_usersSettings/keys")
+        self.assertIn("rsa", self.keygen[0])
+        self.assertTrue(out["details"]["public_key"].startswith("ssh-rsa "))
+        self.assertEqual(self.scans, [("ssh.dev.azure.com", 22)])
+        self.user = "x"
+        self.cli("einrichten", "--url", "https://dev.azure.com/acme", "--client", "box")
+        cfg = gitlink.load_config("dev-azure-com-443")
+        self.assertEqual(gitlink.account_remote(cfg, "acme/proj/app"), "gitlink-dev-azure-com-443:v3/acme/proj/app")
+
+    def test_any_git_server_and_forgejo_without_admin(self):
+        out = self.cli("einrichten", "--url", "https://git.example.net", "--plattform", "git", "--client", "box")
+        self.assertEqual((out["error"], out["details"]["add_key_url"]), ("ssh_key_required_generic", None))
+        self.assertTrue(any("TOFU" in w for w in out["details"]["warnings"]))
+        out = self.cli("einrichten", "--url", "https://forge.example.net", "--plattform", "forgejo", "--konto",
+                       "--client", "box")
+        self.assertEqual(out["details"]["add_key_url"], "https://forge.example.net/user/settings/keys")
+        self.user = "me"
+        self.cli("einrichten", "--url", "https://forge.example.net", "--plattform", "forgejo", "--client", "box")
+        self.assertEqual(self.cli("repo", "--name", "x", "--privat", "--instanz", "forge-example-net-443")["error"],
+                         "account_unsupported")
+        res = self.cli("uebersicht")["result"]["instances"]
+        self.assertEqual([len(i["commands"]) for i in res if i["instance"] == "forge-example-net-443"], [3])
+
+    def test_generic_server_keeps_path_and_ssh_user(self):
+        self.user = "me"
+        self.cli("einrichten", "--url", "https://git.example.net", "--plattform", "git", "--ssh-user", "thomas",
+                 "--client", "box")
+        self.assertIn("User thomas", (self.home / ".ssh" / "config").read_text(encoding="utf-8"))
+        cfg = gitlink.load_config("git-example-net-443")
+        self.assertEqual(gitlink.account_remote(cfg, "/srv/git/p"), "ssh://gitlink-git-example-net-443/srv/git/p")
+        self.assertEqual(gitlink.account_remote(cfg, "p.git"), "gitlink-git-example-net-443:p.git")
+
+    def test_switch_from_bot_to_account_requires_revoke_first(self):
+        gitlink.save_config("forge-example-net-443", {"url": "https://forge.example.net", "platform": "forgejo",
+                                                      "client": "box", "token_name": "gitlink-box", "mcp_server": "m"})
+        out = self.cli("einrichten", "--url", "https://forge.example.net", "--konto", "--client", "box")
+        self.assertEqual(out["error"], "mode_switch")
+
+    def test_bitbucket_server_uses_port_7999_and_ssh_url(self):
+        self.user = "me"
+        self.cli("einrichten", "--url", "https://bb.example.net", "--plattform", "bitbucket-server", "--client", "box")
+        self.assertEqual(self.scans, [("bb.example.net", 7999)])
+        cfg = gitlink.load_config("bb-example-net-443")
+        self.assertEqual(gitlink.account_remote(cfg, "PROJ/app"), "ssh://gitlink-bb-example-net-443/PROJ/app.git")
+
+
+class AccountSshUser(unittest.TestCase):
+    def answer(self, code, out, plat="github"):
+        orig = gitlink.run
+        gitlink.run = lambda cmd, **kw: gitlink.subprocess.CompletedProcess(cmd, code, "", out)
+        try:
+            return gitlink.account_ssh_user(plat, "a", "h", 22)
+        finally:
+            gitlink.run = orig
+
+    def test_greetings_denial_and_unreachable(self):
+        self.assertEqual(self.answer(1, "Hi octo! You've successfully authenticated, but GitHub does not provide shell access."),
+                         (True, "octo"))
+        self.assertEqual(self.answer(1, "Hi there, me! You've successfully authenticated", "forgejo"), (True, "me"))
+        self.assertEqual(self.answer(255, "git@h: Permission denied (publickey)."), (False, None))
+        self.assertEqual(self.answer(1, "remote: Shell access is not supported.", "azure"), (True, None))
+        self.assertEqual(self.answer(255, "remote: Shell access is not supported.\nshell request failed on channel 0", "azure"),
+                         (True, None))
+        self.assertEqual(self.answer(1, "authenticated via ssh key.\nlogged in as tmueter.", "bitbucket"), (True, "tmueter"))
+        with self.assertRaises(gitlink.Fail) as e:
+            self.answer(255, "ssh: Could not resolve hostname h")
+        self.assertEqual(e.exception.code, "ssh_unreachable")
 
 
 # --------------------------------------------------------------------------- Migration

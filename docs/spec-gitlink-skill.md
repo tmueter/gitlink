@@ -167,7 +167,7 @@ Quelle: „Wie registriert der Skill einen Claude-Client auf einem anderen Rechn
 
 ## 9. Außerhalb des Umfangs
 
-- GitHub und gitlab.com (kein Selbsthosting bzw. nur Gruppen-Repos, Ablaufpflicht der Tokens, offizieller MCP-Server nur mit OAuth).
+- GitHub, gitlab.com, Bitbucket und Azure DevOps im Admin-Modus (kein Selbsthosting bzw. nur Gruppen-Repos, Ablaufpflicht der Tokens, offizieller MCP-Server nur mit OAuth). Im Konto-Modus werden sie unterstützt (Abschnitt 11).
 
 - Claude als Akteur innerhalb von Forgejo, etwa als Review-Bot.
 - Ein dauerhaft laufender Webhook-Empfänger. Der Abgleich beim nächsten Lauf genügt.
@@ -186,6 +186,15 @@ Die Entscheidungen stammen aus der zweiten Map „Wayfinder: Skill für Forgejo 
   - Kein Token, kein Bot, kein MCP-Server. Der Skill erzeugt einen Client-Schlüssel, pinnt den Host-Key und legt den SSH-Alias an. Den öffentlichen Schlüssel trägt der Betreiber selbst in seinem GitLab-Konto ein (`ssh_key_required` nennt Schlüssel, Titel und Link); danach bestätigt der Skill das Konto per `ssh -T`.
   - Host-Key per `ssh-keyscan` beim SSH-Ziel (TOFU-Warnung mit Fingerprints zum Vergleich). Das SSH-Ziel kann mit `--ssh-hostname` vom Web-Host abweichen, etwa wenn der Web-Host hinter einem Anmelde-Proxy liegt.
   - `verbinden` verbindet ein Verzeichnis mit einem vom Betreiber angelegten Repo (Prüfung per `git ls-remote`) und schreibt in die `CLAUDE.md`: Claude leistet nur Hilfestellung; `git commit` und `git push` nur auf ausdrückliche Anforderung; keine Änderungen auf GitLab selbst.
-  - `repo`, `freigeben`, `archivieren`, `loeschen` und `abhaengigkeit` lehnt der Skill bei GitLab mit `gitlab_unsupported` ab. `widerrufen` räumt lokal auf und nennt den Link, unter dem der Betreiber den Schlüssel in GitLab entfernt.
+  - `repo`, `freigeben`, `archivieren`, `loeschen` und `abhaengigkeit` lehnt der Skill im Konto-Modus mit `account_unsupported` ab. `widerrufen` räumt lokal auf und nennt den Link, unter dem der Betreiber den Schlüssel in GitLab entfernt.
 - **Abhängigkeiten:** Unterbefehl `abhaengigkeit` setzt, entfernt und listet Issue-Abhängigkeiten per REST als Bot, bei Forgejo und Gitea gleich.
 - **Name und Migration:** Der Skill heißt `gitlink`. Einwand festgehalten: „gitlink“ ist in Git der Fachbegriff für Submodul-Einträge. Bestehende `igit`-Einrichtungen stellt jeder Lauf automatisch um: Konfiguration, Schlüssel, SSH-Alias, known_hosts, MCP-Server, `origin` und `CLAUDE.md`-Hinweis im aktuellen Verzeichnis und in den von `repo` gemerkten Verzeichnissen; Token-Namen am Bot beim nächsten `einrichten`. Andere Verzeichnisse mit `origin` auf den alten Alias meldet der Skill zur Umstellung von Hand.
+
+## 11. Konto-Modus für alle Plattformen und Betriebssysteme
+
+- **Plattformen:** Der GitLab-Weg „nur Konto per SSH“ gilt jetzt für jede Plattform, die schon läuft: GitLab (auch gitlab.com), GitHub (github.com und Enterprise Server), Bitbucket Cloud und Data Center, Azure DevOps, Forgejo und Gitea ohne Admin-Zugang (`--konto`, automatisch für codeberg.org und gitea.com) und jeder andere Git-Server (`--plattform git`). Nötig ist nur die Anmeldung: Der Betreiber trägt den öffentlichen Client-Schlüssel in seinem Konto ein.
+- **Erkennung:** Öffentliche Dienste am Hostnamen (github.com, gitlab.com, bitbucket.org, dev.azure.com, *.visualstudio.com, codeberg.org, gitea.com), GitHub Enterprise über `GET /api/v3/meta` (`installed_version`), Bitbucket Data Center über `GET /rest/api/1.0/application-properties`. Die Erkennung sendet nie einen Token; `insecure_url` gilt daher nur im Admin-Modus.
+- **Anmeldung prüfen:** `ssh -T` gegen den Alias. Begrüßung mit Kontoname (GitLab, GitHub, Bitbucket Cloud, Forgejo/Gitea) → angemeldet mit Konto; „Permission denied“ → Schlüssel fehlt (`ssh_key_required` mit Link zur Schlüsselseite bzw. `ssh_key_required_generic`); Exit-Code 255 oder ein Verbindungsfehler → `ssh_unreachable`; jede andere Antwort des Servers → angemeldet ohne bekannten Kontonamen.
+- **Host-Keys:** github.com und bitbucket.org per HTTPS aus der Quelle des Anbieters (`api.github.com/meta`, `bitbucket.org/site/ssh`), sonst `ssh-keyscan` mit TOFU-Warnung und Link zu den veröffentlichten Fingerprints.
+- **Besonderheiten:** Azure DevOps nimmt nur RSA-Schlüssel an (4096 Bit), SSH-Host `ssh.dev.azure.com`, Remote `alias:v3/org/projekt/repo`. Bitbucket Data Center nutzt Port 7999 und `ssh://alias/PROJEKT/repo.git`.
+- **Betriebssysteme:** Linux, macOS und Windows. Unter Windows ist der MCP-Starter ein Python-Skript (`start-mcp.py`), das Claude Code über den Interpreter aufruft; SSH-Tunnel laufen als Kindprozess statt über `ControlMaster`, den OpenSSH für Windows nicht kennt. Dateien werden als UTF-8 gelesen und geschrieben, MCP-Server-Binaries kommen unter Windows als `.zip` mit `.exe`.
